@@ -49,14 +49,72 @@ def format_number(value):
         return "N/A"
 
     value = float(value)
+    sign = "-" if value < 0 else ""
+    value = abs(value)
+
+    if value >= 1_000_000_000:
+        return f"{sign}${value / 1_000_000_000:,.2f}B"
+
+    if value >= 1_000_000:
+        return f"{sign}${value / 1_000_000:,.2f}M"
+
+    return f"{sign}${value:,.2f}"
+
+def format_count(value):
+    """Format a plain count (e.g. shares) with B / M, no $ sign."""
+    value = float(value)
 
     if abs(value) >= 1_000_000_000:
-        return f"${value / 1_000_000_000:,.2f}B"
+        return f"{value / 1_000_000_000:,.2f}B"
 
     if abs(value) >= 1_000_000:
-        return f"${value / 1_000_000:,.2f}M"
+        return f"{value / 1_000_000:,.2f}M"
 
-    return f"${value:,.2f}"
+    return f"{value:,.0f}"
+
+def format_statement_value(row_name, value):
+    """Pick the right format for a financial statement row."""
+    if value is None or pd.isna(value):
+        return "—"
+
+    name = row_name.lower()
+
+    # Share counts, e.g. "Diluted Average Shares", "Share Issued"
+    if name.endswith("shares") or name.endswith("shares number") or name == "share issued":
+        return f"{format_count(value)} shares"
+
+    # Rates stored as decimals, e.g. "Tax Rate For Calcs" (0.17)
+    if name.startswith("tax rate"):
+        return f"{float(value):.1%}"
+
+    # Per-share dollar amounts, e.g. "Diluted EPS"
+    if name.endswith("eps"):
+        value = float(value)
+        return f"-${abs(value):,.2f}" if value < 0 else f"${value:,.2f}"
+
+    # Everything else on the statements is a dollar amount
+    return format_number(value)
+
+def format_statement(df):
+    """Return a display copy of a financial statement with formatted values."""
+    formatted = pd.DataFrame(
+        {
+            column: [
+                format_statement_value(row, df.at[row, column])
+                for row in df.index
+            ]
+            for column in df.columns
+        },
+        index=df.index
+    )
+
+    # Show dates as 2025-09-30 instead of 2025-09-30 00:00:00
+    formatted.columns = [
+        column.strftime("%Y-%m-%d") if hasattr(column, "strftime") else str(column)
+        for column in df.columns
+    ]
+
+    return formatted
 
 def get_latest_value(df, row_name):
     if df is None or df.empty or row_name not in df.index:
@@ -486,7 +544,7 @@ if ticker_input:
 
             if financials is not None and not financials.empty:
                 st.dataframe(
-                    financials,
+                    format_statement(financials),
                     use_container_width=True
                 )
             else:
@@ -496,7 +554,7 @@ if ticker_input:
 
             if balance_sheet is not None and not balance_sheet.empty:
                 st.dataframe(
-                    balance_sheet,
+                    format_statement(balance_sheet),
                     use_container_width=True
                 )
             else:
@@ -506,7 +564,7 @@ if ticker_input:
 
             if cashflow is not None and not cashflow.empty:
                 st.dataframe(
-                    cashflow,
+                    format_statement(cashflow),
                     use_container_width=True
                 )
             else:
@@ -779,35 +837,49 @@ if ticker_input:
 
             st.subheader("Hypothetical Investment Growth")
 
-            investment_amount = st.number_input(
-                "Initial investment ($)",
-                min_value=0.0,
-                value=1000.0,
-                step=100.0
-            )
+            investment_amount = 1000.0
+            years = 10
 
-            annual_return = st.slider(
-                "Assumed annual return",
-                min_value=-30.0,
-                max_value=40.0,
-                value=10.0,
-                step=1.0
-            ) / 100
+            # ---- Auto-calculated annual returns ----
 
-            years = st.slider(
-                "Investment period",
-                min_value=1,
-                max_value=40,
-                value=10
-            )
+            # 1) Track record: annualized return over the price history.
+            #    Yahoo's prices are adjusted for dividends and splits.
+            closes = history["Close"].dropna()
+            history_years = (
+                closes.index[-1] - closes.index[0]
+            ).days / 365.25
+
+            if history_years >= 1 and closes.iloc[0] > 0:
+                historical_return = (
+                    closes.iloc[-1] / closes.iloc[0]
+                ) ** (1 / history_years) - 1
+                # Keep extreme past runs from dominating
+                historical_return = clamp(historical_return, -0.20, 0.30)
+            else:
+                historical_return = None
+
+            # 2) Market-expected return: cost of equity from the
+            #    Valuation tab (risk-free rate + beta x market premium)
+            expected_return = wacc_details["Cost of equity"]
+
+            # 3) Base case: average of the two
+            if historical_return is not None:
+                base_return = (historical_return + expected_return) / 2
+            else:
+                base_return = expected_return
+
+            scenarios = {"Base case": base_return}
+            if historical_return is not None:
+                scenarios["Historical pace"] = historical_return
+            scenarios["Market-expected"] = expected_return
 
             future_value = investment_amount * (
-                (1 + annual_return) ** years
+                (1 + base_return) ** years
             )
 
             total_gain = future_value - investment_amount
 
-            col1, col2, col3 = st.columns(3)
+            col1, col2, col3, col4 = st.columns(4)
 
             col1.metric(
                 "Initial Investment",
@@ -815,39 +887,67 @@ if ticker_input:
             )
 
             col2.metric(
-                "Projected Value",
-                f"${future_value:,.2f}"
+                "Annual Return (Base Case)",
+                f"{base_return:.2%}"
             )
 
             col3.metric(
+                f"Projected Value ({years} yr)",
+                f"${future_value:,.2f}"
+            )
+
+            col4.metric(
                 "Projected Gain",
                 f"${total_gain:,.2f}"
             )
 
-            growth_data = []
+            with st.expander("How these were calculated"):
 
-            for year in range(years + 1):
-                value = investment_amount * (
-                    (1 + annual_return) ** year
+                st.write(
+                    f"- **Historical pace**: the stock's annualized "
+                    f"return over the last {history_years:.1f} years, "
+                    "including dividends, kept between -20% and 30%: "
+                    + (
+                        f"{historical_return:.2%}"
+                        if historical_return is not None
+                        else "not enough price history"
+                    )
                 )
-
-                growth_data.append({
-                    "Year": year,
-                    "Value": value
-                })
-
-            growth_df = pd.DataFrame(growth_data)
+                st.write(
+                    "- **Market-expected**: the return investors "
+                    "typically demand for this stock's risk "
+                    "(10-year Treasury yield + beta × "
+                    f"{EQUITY_RISK_PREMIUM:.1%} market premium): "
+                    f"{expected_return:.2%}"
+                )
+                st.write(
+                    "- **Base case**: the average of the two, since "
+                    "past returns alone tend to overstate the future: "
+                    f"{base_return:.2%}"
+                )
+                st.caption(
+                    "Hypothetical illustration only, not a forecast "
+                    "or investment advice."
+                )
 
             growth_chart = go.Figure()
 
-            growth_chart.add_trace(
-                go.Scatter(
-                    x=growth_df["Year"],
-                    y=growth_df["Value"],
-                    mode="lines+markers",
-                    name="Investment Value"
+            for name, rate in scenarios.items():
+                growth_chart.add_trace(
+                    go.Scatter(
+                        x=list(range(years + 1)),
+                        y=[
+                            investment_amount * (1 + rate) ** year
+                            for year in range(years + 1)
+                        ],
+                        mode="lines+markers" if name == "Base case" else "lines",
+                        line=dict(
+                            width=3 if name == "Base case" else 1.5,
+                            dash="solid" if name == "Base case" else "dash"
+                        ),
+                        name=f"{name} ({rate:.1%}/yr)"
+                    )
                 )
-            )
 
             growth_chart.update_layout(
                 template="plotly_dark",
