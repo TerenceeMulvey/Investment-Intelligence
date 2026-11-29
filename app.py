@@ -40,6 +40,43 @@ def get_stock_data(ticker_symbol):
     # can't be pickled, and st.cache_data must pickle everything it returns.
     return info, history, financials, balance_sheet, cashflow, estimates
 
+# Live price: polled separately from the hourly snapshot above so the
+# price can tick while the statements and estimates stay cached.
+LIVE_REFRESH_OPTIONS = {
+    "5 seconds": 5,
+    "15 seconds": 15,
+    "30 seconds": 30,
+    "1 minute": 60,
+}
+STALE_QUOTE_MINUTES = 5           # older than this = market closed
+
+# Short TTL so the header and valuation fragments refreshing in the same
+# tick share one request instead of each hitting Yahoo.
+@st.cache_data(ttl=5, show_spinner=False)
+def get_live_quote(ticker_symbol):
+    """
+    Latest regular-session trade, from today's 1-minute bars (Yahoo
+    includes the bar still forming). Returns (price, bar time) or None.
+    """
+    try:
+        bars = yf.Ticker(ticker_symbol).history(period="1d", interval="1m")
+    except Exception:
+        return None
+    if bars is None or bars.empty:
+        return None
+    closes = bars["Close"].dropna()
+    if closes.empty:
+        return None
+    return float(closes.iloc[-1]), closes.index[-1]
+
+def live_price(ticker_symbol, fallback):
+    quote = get_live_quote(ticker_symbol)
+    return quote[0] if quote else fallback
+
+def live_fragment(func):
+    """Re-run func on the sidebar's refresh interval (or never, if off)."""
+    return st.fragment(run_every=refresh_seconds)(func)
+
 def safe_value(data, key, default=None):
     value = data.get(key, default)
 
@@ -814,7 +851,7 @@ def show_ev_multiple_valuation(
             "so the implied equity value is zero or negative."
         )
     else:
-        show_intrinsic_value(intrinsic_value, current_price)
+        show_intrinsic_value(intrinsic_value, ticker, current_price)
 
     # ---- Cash runway: how long until it must raise money ----
     burn = get_annual_cash_burn(cashflow)
@@ -864,7 +901,14 @@ def show_ev_multiple_valuation(
             "out of the median."
         )
 
-def show_intrinsic_value(intrinsic_value, current_price):
+def show_intrinsic_value(intrinsic_value, ticker, fallback_price):
+    """Upside and margin of safety, recomputed against the live price."""
+    live_fragment(_render_intrinsic_value)(
+        intrinsic_value, ticker, fallback_price
+    )
+
+def _render_intrinsic_value(intrinsic_value, ticker, fallback_price):
+    current_price = live_price(ticker, fallback_price)
     upside = (intrinsic_value / current_price - 1) * 100
 
     # Margin of safety = discount of price to value, as a share of value
@@ -919,6 +963,25 @@ analyze_button = st.sidebar.button(
 )
 
 st.sidebar.divider()
+
+live_enabled = st.sidebar.toggle(
+    "Live price",
+    value=True,
+    help="Keep the stock price, market cap, P/E, upside and margin of "
+         "safety updating during market hours. Financial statements "
+         "and estimates still refresh hourly."
+)
+refresh_label = st.sidebar.selectbox(
+    "Refresh every",
+    list(LIVE_REFRESH_OPTIONS),
+    index=1,
+    disabled=not live_enabled,
+)
+refresh_seconds = (
+    LIVE_REFRESH_OPTIONS[refresh_label] if live_enabled else None
+)
+
+st.sidebar.divider()
 st.sidebar.caption("Investment Intelligence | Version 0.1")
 
 # MAIN ANALYSIS
@@ -945,12 +1008,20 @@ if ticker_input:
             info, "longName", ticker_input
         )
 
-        current_price = safe_value(
+        # Price from the hourly snapshot; market cap and P/E in `info`
+        # were struck at this price, so live values scale from it.
+        snapshot_price = safe_value(
             info, "currentPrice"
         )
 
-        if current_price is None and not history.empty:
-            current_price = float(history["Close"].iloc[-1])
+        if snapshot_price is None and not history.empty:
+            snapshot_price = float(history["Close"].iloc[-1])
+
+        current_price = live_price(ticker_input, snapshot_price)
+        previous_close = safe_value(
+            info, "regularMarketPreviousClose",
+            safe_value(info, "previousClose")
+        )
 
         market_cap = safe_value(info, "marketCap")
         trailing_pe = safe_value(info, "trailingPE")
@@ -959,10 +1030,6 @@ if ticker_input:
         beta = safe_value(info, "beta")
         revenue = safe_value(info, "totalRevenue")
         profit_margin = safe_value(info, "profitMargins")
-
-        # Dividend yield = forward annual dividend / price. Yahoo's
-        # "dividendYield" field is already in percent (0.3 = 0.3%), so
-        # compute it directly instead.
         dividend_rate = safe_value(info, "dividendRate")
         if dividend_rate is not None and current_price:
             dividend_yield = float(dividend_rate) / current_price
@@ -1024,27 +1091,71 @@ if ticker_input:
         # TOP METRICS
         # ====================================================
 
-        col1, col2, col3, col4 = st.columns(4)
+        def render_top_metrics():
+            quote = get_live_quote(ticker_input)
+            price = quote[0] if quote else snapshot_price
 
-        col1.metric(
-            "Stock Price",
-            f"${current_price:,.2f}" if current_price else "N/A"
-        )
+            # Shares and earnings don't move intraday, so market cap and
+            # P/E move one-for-one with the price
+            ratio = (
+                price / snapshot_price
+                if price and snapshot_price else 1.0
+            )
 
-        col2.metric(
-            "Market Capitalization",
-            format_number(market_cap)
-        )
+            col1, col2, col3, col4 = st.columns(4)
 
-        col3.metric(
-            "Trailing P/E",
-            f"{trailing_pe:.2f}" if trailing_pe else "N/A"
-        )
+            change = (
+                price - float(previous_close)
+                if price and previous_close else None
+            )
+            col1.metric(
+                "Stock Price",
+                f"${price:,.2f}" if price else "N/A",
+                delta=(
+                    f"{change:+,.2f} "
+                    f"({change / float(previous_close):+.2%})"
+                    if change is not None else None
+                ),
+            )
 
-        col4.metric(
-            "Forward P/E",
-            f"{forward_pe:.2f}" if forward_pe else "N/A"
-        )
+            col2.metric(
+                "Market Capitalization",
+                format_number(market_cap * ratio if market_cap else None)
+            )
+
+            col3.metric(
+                "Trailing P/E",
+                f"{trailing_pe * ratio:.2f}" if trailing_pe else "N/A"
+            )
+
+            col4.metric(
+                "Forward P/E",
+                f"{forward_pe * ratio:.2f}" if forward_pe else "N/A"
+            )
+
+            if quote is None:
+                st.caption(
+                    "No intraday quote available. Showing the last "
+                    "snapshot price."
+                )
+                return
+
+            bar_time = quote[1]
+            age = pd.Timestamp.now(tz=bar_time.tz) - bar_time
+            when = bar_time.strftime("%b %d, %I:%M %p %Z")
+            if age > pd.Timedelta(minutes=STALE_QUOTE_MINUTES):
+                st.caption(f"Market closed · last trade {when}")
+            elif refresh_seconds:
+                st.caption(
+                    f"🟢 Live · refreshing every {refresh_label} · "
+                    f"last trade {when}"
+                )
+            else:
+                st.caption(
+                    f"Live updates off · last trade {when}"
+                )
+
+        live_fragment(render_top_metrics)()
 
         # ====================================================
         # TABS
@@ -1440,7 +1551,9 @@ if ticker_input:
                         f"{intrinsic_value / float(book_value_per_share):.2f}x"
                     )
 
-                    show_intrinsic_value(intrinsic_value, current_price)
+                    show_intrinsic_value(
+                        intrinsic_value, ticker_input, current_price
+                    )
 
             elif base_fcf is None or shares is None:
                 st.error(
@@ -1477,7 +1590,8 @@ if ticker_input:
                 )
 
                 show_intrinsic_value(
-                    dcf["intrinsic_value_per_share"], current_price
+                    dcf["intrinsic_value_per_share"], ticker_input,
+                    current_price
                 )
 
                 st.caption(
