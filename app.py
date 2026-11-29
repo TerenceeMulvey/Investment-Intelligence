@@ -3,7 +3,9 @@ import yfinance as yf
 import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
+import json
 from datetime import datetime
+from pathlib import Path
 
 # APP CONFIGURATION
 
@@ -50,16 +52,22 @@ LIVE_REFRESH_OPTIONS = {
 }
 STALE_QUOTE_MINUTES = 5           # older than this = market closed
 
-# Short TTL so the header and valuation fragments refreshing in the same
-# tick share one request instead of each hitting Yahoo.
+# Short TTL so the header, sidebar and valuation fragments refreshing
+# in the same tick share one request per ticker instead of each hitting
+# Yahoo. Every price and day change in the app comes from here so they
+# always agree.
 @st.cache_data(ttl=5, show_spinner=False)
 def get_live_quote(ticker_symbol):
     """
-    Latest regular-session trade, from today's 1-minute bars (Yahoo
-    includes the bar still forming). Returns (price, bar time) or None.
+    Yahoo's regular-market price (the official close once the session
+    ends, so it includes the closing auction, unlike 1-minute bars),
+    the prior session's close, and the time of the last trade.
+    Returns (price, previous_close, trade_time) or None.
     """
     try:
-        bars = yf.Ticker(ticker_symbol).history(period="1d", interval="1m")
+        stock = yf.Ticker(ticker_symbol)
+        bars = stock.history(period="5d", interval="1d", auto_adjust=False)
+        meta = stock.history_metadata or {}
     except Exception:
         return None
     if bars is None or bars.empty:
@@ -67,7 +75,17 @@ def get_live_quote(ticker_symbol):
     closes = bars["Close"].dropna()
     if closes.empty:
         return None
-    return float(closes.iloc[-1]), closes.index[-1]
+
+    price = meta.get("regularMarketPrice")
+    price = float(price) if price else float(closes.iloc[-1])
+
+    # Prior close = the daily bar before the latest session's bar
+    previous_close = float(closes.iloc[-2]) if len(closes) >= 2 else None
+
+    trade_time = meta.get("regularMarketTime")
+    if trade_time is None:
+        trade_time = closes.index[-1]
+    return price, previous_close, pd.Timestamp(trade_time)
 
 def live_price(ticker_symbol, fallback):
     quote = get_live_quote(ticker_symbol)
@@ -949,11 +967,95 @@ def _render_intrinsic_value(intrinsic_value, ticker, fallback_price):
 
 # SIDEBAR
 
+# STARRED TICKERS
+# Persisted to a JSON file beside the app so stars survive restarts.
+
+WATCHLIST_PATH = Path(__file__).with_name("watchlist.json")
+
+
+def load_starred():
+    try:
+        data = json.loads(WATCHLIST_PATH.read_text(encoding="utf-8"))
+        return [str(t).upper() for t in data if str(t).strip()]
+    except (FileNotFoundError, json.JSONDecodeError, TypeError):
+        return []
+
+
+def save_starred(tickers):
+    WATCHLIST_PATH.write_text(json.dumps(tickers, indent=2), encoding="utf-8")
+
+
+def toggle_star(ticker):
+    starred = st.session_state.starred
+    if ticker in starred:
+        starred.remove(ticker)
+    else:
+        starred.append(ticker)
+    save_starred(starred)
+
+
+def open_ticker(ticker):
+    # Runs as a button callback, i.e. before the ticker widget is drawn.
+    # The button lives in a fragment, so flag a full-app rerun too.
+    st.session_state.ticker = ticker
+    st.session_state.open_pending = True
+
+
+def render_starred(active_ticker=None, active_quote=None):
+    """
+    Starred list with price and day change. The profile's live header
+    passes in its own quote so the open ticker shows exactly the numbers
+    the header shows, updated in the same refresh.
+    """
+    starred_state["drawn"] = True
+    st.subheader("⭐ Starred")
+    starred = st.session_state.starred
+    if not starred:
+        st.caption("Click ☆ next to a company name to star it.")
+        return
+
+    for starred_ticker in starred:
+        if starred_ticker == active_ticker and active_quote:
+            quote = active_quote
+        else:
+            quote = get_live_quote(starred_ticker)
+        price = quote[0] if quote else None
+        change = (
+            (price / quote[1] - 1) * 100
+            if quote and quote[1] else None
+        )
+        label = f"**{starred_ticker}**"
+        if price is not None:
+            label += f" · ${price:,.2f}"
+        if change is not None:
+            color = "green" if change >= 0 else "red"
+            label += f" · :{color}[{change:+.2f}%]"
+        st.button(
+            label,
+            key=f"open_{starred_ticker}",
+            on_click=open_ticker,
+            args=(starred_ticker,),
+            type=(
+                "primary" if starred_ticker == st.session_state.ticker
+                .upper().strip() else "secondary"
+            ),
+            use_container_width=True,
+        )
+
+
+if "starred" not in st.session_state:
+    st.session_state.starred = load_starred()
+if "ticker" not in st.session_state:
+    st.session_state.ticker = "AAPL"
+# A full run handles any pending open; only fragment runs need the flag
+st.session_state.pop("open_pending", None)
+starred_state = {"drawn": False}
+
 st.sidebar.header("Company Analyzer")
 
 ticker_input = st.sidebar.text_input(
     "Enter stock ticker",
-    value="AAPL"
+    key="ticker"
 ).upper().strip()
 
 analyze_button = st.sidebar.button(
@@ -961,6 +1063,12 @@ analyze_button = st.sidebar.button(
     type="primary",
     use_container_width=True
 )
+
+st.sidebar.divider()
+
+# Filled by the profile's live header (so both refresh together), or
+# statically at the end of the script when no profile is shown
+starred_box = st.sidebar.container()
 
 st.sidebar.divider()
 
@@ -1002,6 +1110,8 @@ if ticker_input:
 
         if history.empty:
             st.error("No historical stock data found for this ticker.")
+            with starred_box:
+                render_starred()
             st.stop()
 
         company_name = safe_value(
@@ -1079,7 +1189,21 @@ if ticker_input:
         # COMPANY HEADER
         # ====================================================
 
-        st.header(company_name)
+        is_starred = ticker_input in st.session_state.starred
+        header_col, star_col = st.columns([12, 1])
+        with header_col:
+            st.header(company_name)
+        with star_col:
+            st.button(
+                "★" if is_starred else "☆",
+                key="star_toggle",
+                on_click=toggle_star,
+                args=(ticker_input,),
+                help=(
+                    "Remove from starred" if is_starred
+                    else "Star this ticker"
+                ),
+            )
 
         st.caption(
             f"{ticker_input} | "
@@ -1092,8 +1216,25 @@ if ticker_input:
         # ====================================================
 
         def render_top_metrics():
+            # A starred ticker was clicked in the sidebar during a
+            # fragment-only run: load its profile with a full rerun
+            if st.session_state.pop("open_pending", False):
+                st.rerun()
+
             quote = get_live_quote(ticker_input)
             price = quote[0] if quote else snapshot_price
+            # Same prior close as the sidebar; `info` only as a fallback
+            prior_close = (
+                quote[1] if quote and quote[1] else previous_close
+            )
+
+            # Sidebar starred list redraws in this same pass, using the
+            # exact numbers shown here for the open ticker
+            with starred_box:
+                render_starred(
+                    ticker_input,
+                    (price, float(prior_close) if prior_close else None),
+                )
 
             # Shares and earnings don't move intraday, so market cap and
             # P/E move one-for-one with the price
@@ -1105,15 +1246,15 @@ if ticker_input:
             col1, col2, col3, col4 = st.columns(4)
 
             change = (
-                price - float(previous_close)
-                if price and previous_close else None
+                price - float(prior_close)
+                if price and prior_close else None
             )
             col1.metric(
                 "Stock Price",
                 f"${price:,.2f}" if price else "N/A",
                 delta=(
                     f"{change:+,.2f} "
-                    f"({change / float(previous_close):+.2%})"
+                    f"({change / float(prior_close):+.2%})"
                     if change is not None else None
                 ),
             )
@@ -1140,7 +1281,7 @@ if ticker_input:
                 )
                 return
 
-            bar_time = quote[1]
+            bar_time = quote[2]
             age = pd.Timestamp.now(tz=bar_time.tz) - bar_time
             when = bar_time.strftime("%b %d, %I:%M %p %Z")
             if age > pd.Timedelta(minutes=STALE_QUOTE_MINUTES):
@@ -1784,3 +1925,8 @@ else:
     )
 
     st.subheader("Your investment research platform is coming together")
+
+# No live profile drew the starred list (no ticker, or an error)
+if not starred_state["drawn"]:
+    with starred_box:
+        render_starred()
