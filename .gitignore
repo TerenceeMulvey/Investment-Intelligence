@@ -6,3 +6,4 @@ venv/
 .streamlit/secrets.toml
 .vscode/
 .claude/
+watchlist.json
