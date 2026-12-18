@@ -43,6 +43,35 @@ def get_stock_data(ticker_symbol):
     # can't be pickled, and st.cache_data must pickle everything it returns.
     return info, history, financials, balance_sheet, cashflow, estimates
 
+
+FUND_QUOTE_TYPES = ("ETF", "MUTUALFUND")
+
+def is_fund(info):
+    return safe_value(info, "quoteType") in FUND_QUOTE_TYPES
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_fund_data(ticker_symbol):
+    """
+    ETF / mutual fund composition from Yahoo. Every piece is optional:
+    equity funds have no bond ratings, bond funds no sector weights.
+    """
+    try:
+        funds = yf.Ticker(ticker_symbol).funds_data
+    except Exception:
+        return {}
+
+    data = {}
+    for name in [
+        "top_holdings", "sector_weightings", "asset_classes",
+        "fund_operations", "equity_holdings", "bond_holdings",
+        "bond_ratings",
+    ]:
+        try:
+            data[name] = getattr(funds, name)
+        except Exception:
+            data[name] = None
+    return data
+
 # Live price: polled separately from the hourly snapshot above so the
 # price can tick while the statements and estimates stay cached.
 LIVE_REFRESH_OPTIONS = {
@@ -1518,11 +1547,40 @@ if ticker_input:
             safe_value(info, "previousClose")
         )
 
+        is_etf = is_fund(info)
+        fund_data = get_fund_data(ticker_input) if is_etf else {}
+
         market_cap = safe_value(info, "marketCap")
         trailing_pe = safe_value(info, "trailingPE")
         forward_pe = safe_value(info, "forwardPE")
         price_to_book = safe_value(info, "priceToBook")
         beta = safe_value(info, "beta")
+        if beta is None and is_etf:
+            # Funds report a 3-year beta instead of the 5-year monthly one
+            beta = safe_value(info, "beta3Year")
+
+        # Fund facts (None for companies)
+        fund_assets = safe_value(info, "totalAssets")
+        fund_yield = safe_value(info, "yield")
+        fund_nav = safe_value(info, "navPrice")
+        fund_expense = None
+        fund_expense_category = None
+        operations = fund_data.get("fund_operations")
+        if operations is not None and not operations.empty:
+            expense_row = "Annual Report Expense Ratio"
+            if expense_row in operations.index:
+                fund_expense = pd.to_numeric(
+                    operations.loc[expense_row].iloc[0], errors="coerce"
+                )
+                fund_expense_category = pd.to_numeric(
+                    operations.loc[expense_row].iloc[-1], errors="coerce"
+                )
+        if (fund_expense is None or pd.isna(fund_expense)) and is_etf:
+            # Yahoo quotes this one in percent (0.09 = 0.09%)
+            net_expense = safe_value(info, "netExpenseRatio")
+            fund_expense = (
+                float(net_expense) / 100 if net_expense is not None else None
+            )
         revenue = safe_value(info, "totalRevenue")
         profit_margin = safe_value(info, "profitMargins")
         dividend_rate = safe_value(info, "dividendRate")
@@ -1590,11 +1648,19 @@ if ticker_input:
                 ),
             )
 
-        st.caption(
-            f"{ticker_input} | "
-            f"{safe_value(info, 'sector', 'N/A')} | "
-            f"{safe_value(info, 'industry', 'N/A')}"
-        )
+        if is_etf:
+            st.caption(
+                f"{ticker_input} | "
+                f"{'ETF' if safe_value(info, 'quoteType') == 'ETF' else 'Mutual fund'} | "
+                f"{safe_value(info, 'category', 'N/A')} | "
+                f"{safe_value(info, 'fundFamily', 'N/A')}"
+            )
+        else:
+            st.caption(
+                f"{ticker_input} | "
+                f"{safe_value(info, 'sector', 'N/A')} | "
+                f"{safe_value(info, 'industry', 'N/A')}"
+            )
 
         # ====================================================
         # TOP METRICS
@@ -1635,7 +1701,7 @@ if ticker_input:
                 if price and prior_close else None
             )
             col1.metric(
-                "Stock Price",
+                "Price" if is_etf else "Stock Price",
                 f"${price:,.2f}" if price else "N/A",
                 delta=(
                     f"{change:+,.2f} "
@@ -1644,20 +1710,38 @@ if ticker_input:
                 ),
             )
 
-            col2.metric(
-                "Market Capitalization",
-                format_number(market_cap * ratio if market_cap else None)
-            )
+            if is_etf:
+                col2.metric(
+                    "Net Assets (AUM)",
+                    format_number(fund_assets),
+                )
+                col3.metric(
+                    "Expense Ratio",
+                    f"{fund_expense:.2%}"
+                    if fund_expense is not None and pd.notna(fund_expense)
+                    else "N/A",
+                    help="Share of your investment the fund charges per year.",
+                )
+                col4.metric(
+                    "Yield",
+                    f"{fund_yield:.2%}" if fund_yield is not None else "N/A",
+                    help="Trailing 12-month distribution yield.",
+                )
+            else:
+                col2.metric(
+                    "Market Capitalization",
+                    format_number(market_cap * ratio if market_cap else None)
+                )
 
-            col3.metric(
-                "Trailing P/E",
-                f"{trailing_pe * ratio:.2f}" if trailing_pe else "N/A"
-            )
+                col3.metric(
+                    "Trailing P/E",
+                    f"{trailing_pe * ratio:.2f}" if trailing_pe else "N/A"
+                )
 
-            col4.metric(
-                "Forward P/E",
-                f"{forward_pe * ratio:.2f}" if forward_pe else "N/A"
-            )
+                col4.metric(
+                    "Forward P/E",
+                    f"{forward_pe * ratio:.2f}" if forward_pe else "N/A"
+                )
 
             if quote is None:
                 st.caption(
@@ -1687,14 +1771,25 @@ if ticker_input:
         # TABS
         # ====================================================
 
-        tab1, tab_signals, tab_quant, tab2, tab3, tab4 = st.tabs([
-            "Overview",
-            "Buy/Sell Signals",
-            "Quant Analysis",
-            "Financials",
-            "Valuation",
-            "Growth"
-        ])
+        # Funds have no income statement or free cash flow to value, so
+        # they get a Holdings tab in place of Financials and Valuation
+        if is_etf:
+            tab1, tab_signals, tab_quant, tab_holdings, tab4 = st.tabs([
+                "Overview",
+                "Buy/Sell Signals",
+                "Quant Analysis",
+                "Holdings",
+                "Growth"
+            ])
+        else:
+            tab1, tab_signals, tab_quant, tab2, tab3, tab4 = st.tabs([
+                "Overview",
+                "Buy/Sell Signals",
+                "Quant Analysis",
+                "Financials",
+                "Valuation",
+                "Growth"
+            ])
 
         # ====================================================
         # OVERVIEW TAB
@@ -1702,7 +1797,7 @@ if ticker_input:
 
         with tab1:
 
-            st.subheader("Historical Stock Performance")
+            st.subheader("Historical Price Performance")
 
             chart = go.Figure()
 
@@ -1749,46 +1844,66 @@ if ticker_input:
                 else "N/A"
             )
 
-            st.subheader("Company Description")
+            label = "Fund" if is_etf else "Company"
+            st.subheader(f"{label} Description")
 
             description = safe_value(
                 info,
                 "longBusinessSummary",
-                "Company description unavailable."
+                f"{label} description unavailable."
             )
 
             st.write(description)
 
-            st.subheader("Company Metrics")
+            st.subheader(f"{label} Metrics")
 
-            metrics = {
-                "Revenue": format_number(revenue),
-                "Profit Margin": (
-                    f"{profit_margin * 100:.2f}%"
-                    if profit_margin is not None
-                    else "N/A"
-                ),
-                "Return on Equity": (
-                    f"{return_on_equity * 100:.2f}%"
-                    if return_on_equity is not None
-                    else "N/A"
-                ),
-                "Debt to Equity": (
-                    f"{debt_to_equity:.2f}x"
-                    if debt_to_equity is not None
-                    else "N/A"
-                ),
-                "Price to Book": (
-                    f"{price_to_book:.2f}"
-                    if price_to_book is not None
-                    else "N/A"
-                ),
-                "Dividend Yield": (
-                    f"{dividend_yield * 100:.2f}%"
-                    if dividend_yield is not None
-                    else "N/A"
-                )
-            }
+            if is_etf:
+                metrics = {
+                    "Category": safe_value(info, "category", "N/A"),
+                    "Fund Family": safe_value(info, "fundFamily", "N/A"),
+                    "Net Assets": format_number(fund_assets),
+                    "Expense Ratio": (
+                        f"{fund_expense:.2%}"
+                        if fund_expense is not None and pd.notna(fund_expense)
+                        else "N/A"
+                    ),
+                    "Yield": (
+                        f"{fund_yield:.2%}"
+                        if fund_yield is not None else "N/A"
+                    ),
+                    "Trailing P/E (holdings)": (
+                        f"{trailing_pe:.2f}" if trailing_pe else "N/A"
+                    ),
+                }
+            else:
+                metrics = {
+                    "Revenue": format_number(revenue),
+                    "Profit Margin": (
+                        f"{profit_margin * 100:.2f}%"
+                        if profit_margin is not None
+                        else "N/A"
+                    ),
+                    "Return on Equity": (
+                        f"{return_on_equity * 100:.2f}%"
+                        if return_on_equity is not None
+                        else "N/A"
+                    ),
+                    "Debt to Equity": (
+                        f"{debt_to_equity:.2f}x"
+                        if debt_to_equity is not None
+                        else "N/A"
+                    ),
+                    "Price to Book": (
+                        f"{price_to_book:.2f}"
+                        if price_to_book is not None
+                        else "N/A"
+                    ),
+                    "Dividend Yield": (
+                        f"{dividend_yield * 100:.2f}%"
+                        if dividend_yield is not None
+                        else "N/A"
+                    )
+                }
 
             st.table(
                 pd.DataFrame(
@@ -1797,364 +1912,681 @@ if ticker_input:
                 )
             )
 
-        # ====================================================
-        # FINANCIALS TAB
-        # ====================================================
+        if not is_etf:
 
-        with tab2:
+            # ====================================================
+            # FINANCIALS TAB
+            # ====================================================
 
-            st.subheader("Income Statement")
+            with tab2:
 
-            if financials is not None and not financials.empty:
-                st.dataframe(
-                    format_statement(financials),
-                    use_container_width=True
-                )
-            else:
-                st.warning("Income statement unavailable.")
+                st.subheader("Income Statement")
 
-            st.subheader("Balance Sheet")
-
-            if balance_sheet is not None and not balance_sheet.empty:
-                st.dataframe(
-                    format_statement(balance_sheet),
-                    use_container_width=True
-                )
-            else:
-                st.warning("Balance sheet unavailable.")
-
-            st.subheader("Cash Flow Statement")
-
-            if cashflow is not None and not cashflow.empty:
-                st.dataframe(
-                    format_statement(cashflow),
-                    use_container_width=True
-                )
-            else:
-                st.warning("Cash flow data unavailable.")
-
-        # ====================================================
-        # VALUATION TAB
-        # ====================================================
-
-        with tab3:
-
-            st.subheader("Preliminary DCF Valuation")
-
-            st.info(
-                "Growth, discount rate, and terminal growth are "
-                "calculated automatically from this company's "
-                "financials, analyst estimates, and the live 10-year "
-                "Treasury yield. You can fine-tune them below."
-            )
-
-            # ---- Auto-calculated assumptions ----
-
-            risk_free_rate = get_risk_free_rate()
-
-            auto_discount, wacc_details, cost_of_debt_method = (
-                estimate_discount_rate(
-                    info, financials, balance_sheet, risk_free_rate
-                )
-            )
-
-            # Banks and insurers: debt is raw material, not financing, so
-            # free cash flow and WACC don't apply. Value the equity
-            # directly, discounting at the cost of equity.
-            is_financial = is_financial_company(info)
-            if is_financial:
-                auto_discount = wacc_details["Cost of equity"]
-
-            auto_terminal, terminal_details, terminal_method = (
-                estimate_terminal_growth(
-                    info, financials, balance_sheet, cashflow,
-                    wacc_details["Effective tax rate (latest year)"],
-                    risk_free_rate, is_financial, return_on_equity,
-                )
-            )
-
-            # Unlevered free cash flow, so it matches the WACC
-            fcff_history = calculate_fcff_history(
-                cashflow,
-                financials,
-                balance_sheet,
-                wacc_details["Effective tax rate (latest year)"],
-                wacc_details["Pre-tax cost of debt"],
-            )
-
-            if fcff_history is not None:
-                base_fcf, base_fcf_method = latest_fcff(fcff_history)
-            else:
-                base_fcf, base_fcf_method = None, "Unavailable"
-
-            auto_growth, growth_signals = estimate_fcf_growth(
-                fcff_history, financials, info, estimates
-            )
-
-            shares = get_total_shares(info, financials)
-
-            claims = get_non_equity_claims(info, balance_sheet)
-            net_claims = sum(claims.values())
-
-            st.write(
-                "Starting free cash flow to the firm (normalized):",
-                format_number(base_fcf)
-            )
-
-            st.write(
-                "Shares outstanding (all classes):",
-                format_count(shares) if shares else "N/A"
-            )
-
-            col1, col2, col3 = st.columns(3)
-
-            col1.metric(
-                f"FCF Growth (yrs 1-{HIGH_GROWTH_YEARS})",
-                f"{auto_growth:.2%}"
-            )
-
-            col2.metric(
-                "Discount Rate (Cost of Equity)"
-                if is_financial else "Discount Rate (WACC)",
-                f"{auto_discount:.2%}"
-            )
-
-            col3.metric(
-                "Terminal Growth",
-                f"{auto_terminal:.2%}"
-            )
-
-            with st.expander("How these were calculated"):
-
-                st.markdown(
-                    "**Free cash flow**: unlevered free cash flow "
-                    "(FCFF) = operating cash flow − capex + interest × "
-                    "(1 − tax rate). This is the cash available to both "
-                    "lenders and shareholders, which is what a WACC "
-                    f"discounts. Starting value: {base_fcf_method}."
-                )
-                _, capex_note = get_capex_history(cashflow)
-                if capex_note:
-                    st.markdown(f"*{capex_note}*")
-                if fcff_history is not None:
-                    for date, value in fcff_history.items():
-                        label = date.strftime("%Y") if hasattr(date, "strftime") else str(date)
-                        st.write(f"- FY{label}: {format_number(value)}")
-
-                st.markdown(
-                    "**Growth**: median of the signals below. "
-                    f"Used for years 1-{HIGH_GROWTH_YEARS}, "
-                    "then fades in a straight line to terminal growth "
-                    f"by year {PROJECTION_YEARS}."
-                )
-                for label, value in growth_signals.items():
-                    st.write(f"- {label}: {value:.2%}")
-
-                st.markdown(
-                    "**Discount rate**: WACC. Cost of equity = "
-                    "risk-free rate + beta × "
-                    f"{EQUITY_RISK_PREMIUM:.1%} market premium. Cost of "
-                    f"debt: {cost_of_debt_method.lower()}, after tax. "
-                    "WACC = (E/V × Re) + (D/V × Rd × (1 − T)), where "
-                    "E = market cap, D = total debt, and V = E + D."
-                )
-                for label, value in wacc_details.items():
-                    if value is None:
-                        st.write(f"- {label}: N/A")
-                    elif label.startswith("Beta"):
-                        st.write(f"- {label}: {value:.2f}")
-                    else:
-                        st.write(f"- {label}: {value:.2%}")
-
-                st.markdown(
-                    "**Terminal growth**: how fast the company can grow "
-                    "forever, from its own fundamentals. "
-                    + (
-                        "Banks and insurers: ROE × retention ratio "
-                        "(the share of profit kept, not paid out)."
-                        if is_financial else
-                        "Reinvestment rate × ROIC: the share of "
-                        "after-tax operating profit (NOPAT) put back into "
-                        "the business, times the return it earns on capital."
-                    )
-                    + " Capped at the risk-free rate, since nothing can "
-                    "outgrow the economy forever. "
-                    f"Result: {terminal_method.lower()}."
-                )
-                for label, value in terminal_details.items():
-                    if label.startswith(("NOPAT", "Reinvestment (")):
-                        st.write(f"- {label}: {format_number(value)}")
-                    else:
-                        st.write(f"- {label}: {value:.2%}")
-
-                st.markdown(
-                    "**Equity value** = enterprise value − debt + cash "
-                    "− minority interest − preferred stock. Cash flows "
-                    "are discounted with the mid-year convention."
-                )
-                for label, value in claims.items():
-                    st.write(f"- {label}: {format_number(value)}")
-
-            # Optional manual override. Keys include the ticker so the
-            # sliders reset to the calculated values for each company.
-            with st.expander("Adjust assumptions (optional)"):
-
-                adj1, adj2, adj3 = st.columns(3)
-
-                with adj1:
-                    growth_rate = st.slider(
-                        f"FCF growth (years 1-{HIGH_GROWTH_YEARS})",
-                        # Widen the range if raw growth falls outside it
-                        min_value=float(min(-10.0, np.floor(auto_growth * 100))),
-                        max_value=float(max(40.0, np.ceil(auto_growth * 100))),
-                        value=round(auto_growth * 200) / 2,
-                        step=0.5,
-                        key=f"growth_{ticker_input}"
-                    ) / 100
-
-                with adj2:
-                    discount_rate = st.slider(
-                        "Discount rate",
-                        # Widen the range if the raw WACC falls outside it
-                        min_value=float(min(5.0, np.floor(auto_discount * 100))),
-                        max_value=float(max(20.0, np.ceil(auto_discount * 100))),
-                        value=round(auto_discount * 200) / 2,
-                        step=0.5,
-                        key=f"discount_{ticker_input}"
-                    ) / 100
-
-                with adj3:
-                    terminal_growth = st.slider(
-                        "Terminal growth rate",
-                        # Widen the range if the calculated rate falls outside it
-                        min_value=float(min(0.0, np.floor(auto_terminal * 100))),
-                        max_value=float(max(5.0, np.ceil(auto_terminal * 100))),
-                        value=round(auto_terminal * 400) / 4,
-                        step=0.25,
-                        key=f"terminal_{ticker_input}"
-                    ) / 100
-
-            # Use the exact calculated values unless the user moved a slider
-            if abs(growth_rate * 100 - round(auto_growth * 200) / 2) < 1e-9:
-                growth_rate = auto_growth
-            if abs(discount_rate * 100 - round(auto_discount * 200) / 2) < 1e-9:
-                discount_rate = auto_discount
-            if abs(terminal_growth * 100 - round(auto_terminal * 400) / 4) < 1e-9:
-                terminal_growth = auto_terminal
-
-            if is_financial:
-                st.warning(
-                    "This is a bank, insurer, or capital-markets firm, so "
-                    "the cash-flow DCF above doesn't apply. It is valued "
-                    "with a residual income (justified price-to-book) "
-                    "model instead: value = book value per share × "
-                    "(ROE − g) / (cost of equity − g)."
-                )
-
-                book_value_per_share = safe_value(info, "bookValue")
-
-                if (
-                    book_value_per_share is None
-                    or return_on_equity is None
-                    or discount_rate <= terminal_growth
-                ):
-                    st.error(
-                        "Insufficient book value or ROE data to value "
-                        "this company."
+                if financials is not None and not financials.empty:
+                    st.dataframe(
+                        format_statement(financials),
+                        use_container_width=True
                     )
                 else:
-                    intrinsic_value = residual_income_value(
-                        float(book_value_per_share),
-                        float(return_on_equity),
-                        discount_rate,
-                        terminal_growth,
+                    st.warning("Income statement unavailable.")
+
+                st.subheader("Balance Sheet")
+
+                if balance_sheet is not None and not balance_sheet.empty:
+                    st.dataframe(
+                        format_statement(balance_sheet),
+                        use_container_width=True
+                    )
+                else:
+                    st.warning("Balance sheet unavailable.")
+
+                st.subheader("Cash Flow Statement")
+
+                if cashflow is not None and not cashflow.empty:
+                    st.dataframe(
+                        format_statement(cashflow),
+                        use_container_width=True
+                    )
+                else:
+                    st.warning("Cash flow data unavailable.")
+
+            # ====================================================
+            # VALUATION TAB
+            # ====================================================
+
+            with tab3:
+
+                st.subheader("Preliminary DCF Valuation")
+
+                st.info(
+                    "Growth, discount rate, and terminal growth are "
+                    "calculated automatically from this company's "
+                    "financials, analyst estimates, and the live 10-year "
+                    "Treasury yield. You can fine-tune them below."
+                )
+
+                # ---- Auto-calculated assumptions ----
+
+                risk_free_rate = get_risk_free_rate()
+
+                auto_discount, wacc_details, cost_of_debt_method = (
+                    estimate_discount_rate(
+                        info, financials, balance_sheet, risk_free_rate
+                    )
+                )
+
+                # Banks and insurers: debt is raw material, not financing, so
+                # free cash flow and WACC don't apply. Value the equity
+                # directly, discounting at the cost of equity.
+                is_financial = is_financial_company(info)
+                if is_financial:
+                    auto_discount = wacc_details["Cost of equity"]
+
+                auto_terminal, terminal_details, terminal_method = (
+                    estimate_terminal_growth(
+                        info, financials, balance_sheet, cashflow,
+                        wacc_details["Effective tax rate (latest year)"],
+                        risk_free_rate, is_financial, return_on_equity,
+                    )
+                )
+
+                # Unlevered free cash flow, so it matches the WACC
+                fcff_history = calculate_fcff_history(
+                    cashflow,
+                    financials,
+                    balance_sheet,
+                    wacc_details["Effective tax rate (latest year)"],
+                    wacc_details["Pre-tax cost of debt"],
+                )
+
+                if fcff_history is not None:
+                    base_fcf, base_fcf_method = latest_fcff(fcff_history)
+                else:
+                    base_fcf, base_fcf_method = None, "Unavailable"
+
+                auto_growth, growth_signals = estimate_fcf_growth(
+                    fcff_history, financials, info, estimates
+                )
+
+                shares = get_total_shares(info, financials)
+
+                claims = get_non_equity_claims(info, balance_sheet)
+                net_claims = sum(claims.values())
+
+                st.write(
+                    "Starting free cash flow to the firm (normalized):",
+                    format_number(base_fcf)
+                )
+
+                st.write(
+                    "Shares outstanding (all classes):",
+                    format_count(shares) if shares else "N/A"
+                )
+
+                col1, col2, col3 = st.columns(3)
+
+                col1.metric(
+                    f"FCF Growth (yrs 1-{HIGH_GROWTH_YEARS})",
+                    f"{auto_growth:.2%}"
+                )
+
+                col2.metric(
+                    "Discount Rate (Cost of Equity)"
+                    if is_financial else "Discount Rate (WACC)",
+                    f"{auto_discount:.2%}"
+                )
+
+                col3.metric(
+                    "Terminal Growth",
+                    f"{auto_terminal:.2%}"
+                )
+
+                with st.expander("How these were calculated"):
+
+                    st.markdown(
+                        "**Free cash flow**: unlevered free cash flow "
+                        "(FCFF) = operating cash flow − capex + interest × "
+                        "(1 − tax rate). This is the cash available to both "
+                        "lenders and shareholders, which is what a WACC "
+                        f"discounts. Starting value: {base_fcf_method}."
+                    )
+                    _, capex_note = get_capex_history(cashflow)
+                    if capex_note:
+                        st.markdown(f"*{capex_note}*")
+                    if fcff_history is not None:
+                        for date, value in fcff_history.items():
+                            label = date.strftime("%Y") if hasattr(date, "strftime") else str(date)
+                            st.write(f"- FY{label}: {format_number(value)}")
+
+                    st.markdown(
+                        "**Growth**: median of the signals below. "
+                        f"Used for years 1-{HIGH_GROWTH_YEARS}, "
+                        "then fades in a straight line to terminal growth "
+                        f"by year {PROJECTION_YEARS}."
+                    )
+                    for label, value in growth_signals.items():
+                        st.write(f"- {label}: {value:.2%}")
+
+                    st.markdown(
+                        "**Discount rate**: WACC. Cost of equity = "
+                        "risk-free rate + beta × "
+                        f"{EQUITY_RISK_PREMIUM:.1%} market premium. Cost of "
+                        f"debt: {cost_of_debt_method.lower()}, after tax. "
+                        "WACC = (E/V × Re) + (D/V × Rd × (1 − T)), where "
+                        "E = market cap, D = total debt, and V = E + D."
+                    )
+                    for label, value in wacc_details.items():
+                        if value is None:
+                            st.write(f"- {label}: N/A")
+                        elif label.startswith("Beta"):
+                            st.write(f"- {label}: {value:.2f}")
+                        else:
+                            st.write(f"- {label}: {value:.2%}")
+
+                    st.markdown(
+                        "**Terminal growth**: how fast the company can grow "
+                        "forever, from its own fundamentals. "
+                        + (
+                            "Banks and insurers: ROE × retention ratio "
+                            "(the share of profit kept, not paid out)."
+                            if is_financial else
+                            "Reinvestment rate × ROIC: the share of "
+                            "after-tax operating profit (NOPAT) put back into "
+                            "the business, times the return it earns on capital."
+                        )
+                        + " Capped at the risk-free rate, since nothing can "
+                        "outgrow the economy forever. "
+                        f"Result: {terminal_method.lower()}."
+                    )
+                    for label, value in terminal_details.items():
+                        if label.startswith(("NOPAT", "Reinvestment (")):
+                            st.write(f"- {label}: {format_number(value)}")
+                        else:
+                            st.write(f"- {label}: {value:.2%}")
+
+                    st.markdown(
+                        "**Equity value** = enterprise value − debt + cash "
+                        "− minority interest − preferred stock. Cash flows "
+                        "are discounted with the mid-year convention."
+                    )
+                    for label, value in claims.items():
+                        st.write(f"- {label}: {format_number(value)}")
+
+                # Optional manual override. Keys include the ticker so the
+                # sliders reset to the calculated values for each company.
+                with st.expander("Adjust assumptions (optional)"):
+
+                    adj1, adj2, adj3 = st.columns(3)
+
+                    with adj1:
+                        growth_rate = st.slider(
+                            f"FCF growth (years 1-{HIGH_GROWTH_YEARS})",
+                            # Widen the range if raw growth falls outside it
+                            min_value=float(min(-10.0, np.floor(auto_growth * 100))),
+                            max_value=float(max(40.0, np.ceil(auto_growth * 100))),
+                            value=round(auto_growth * 200) / 2,
+                            step=0.5,
+                            key=f"growth_{ticker_input}"
+                        ) / 100
+
+                    with adj2:
+                        discount_rate = st.slider(
+                            "Discount rate",
+                            # Widen the range if the raw WACC falls outside it
+                            min_value=float(min(5.0, np.floor(auto_discount * 100))),
+                            max_value=float(max(20.0, np.ceil(auto_discount * 100))),
+                            value=round(auto_discount * 200) / 2,
+                            step=0.5,
+                            key=f"discount_{ticker_input}"
+                        ) / 100
+
+                    with adj3:
+                        terminal_growth = st.slider(
+                            "Terminal growth rate",
+                            # Widen the range if the calculated rate falls outside it
+                            min_value=float(min(0.0, np.floor(auto_terminal * 100))),
+                            max_value=float(max(5.0, np.ceil(auto_terminal * 100))),
+                            value=round(auto_terminal * 400) / 4,
+                            step=0.25,
+                            key=f"terminal_{ticker_input}"
+                        ) / 100
+
+                # Use the exact calculated values unless the user moved a slider
+                if abs(growth_rate * 100 - round(auto_growth * 200) / 2) < 1e-9:
+                    growth_rate = auto_growth
+                if abs(discount_rate * 100 - round(auto_discount * 200) / 2) < 1e-9:
+                    discount_rate = auto_discount
+                if abs(terminal_growth * 100 - round(auto_terminal * 400) / 4) < 1e-9:
+                    terminal_growth = auto_terminal
+
+                if is_financial:
+                    st.warning(
+                        "This is a bank, insurer, or capital-markets firm, so "
+                        "the cash-flow DCF above doesn't apply. It is valued "
+                        "with a residual income (justified price-to-book) "
+                        "model instead: value = book value per share × "
+                        "(ROE − g) / (cost of equity − g)."
                     )
 
-                    st.write(
-                        f"- Book value per share: ${float(book_value_per_share):,.2f}\n"
-                        f"- Return on equity: {return_on_equity:.2%}\n"
-                        f"- Cost of equity: {discount_rate:.2%}\n"
-                        f"- Long-run growth: {terminal_growth:.2%}\n"
-                        "- Justified price-to-book: "
-                        f"{intrinsic_value / float(book_value_per_share):.2f}x"
+                    book_value_per_share = safe_value(info, "bookValue")
+
+                    if (
+                        book_value_per_share is None
+                        or return_on_equity is None
+                        or discount_rate <= terminal_growth
+                    ):
+                        st.error(
+                            "Insufficient book value or ROE data to value "
+                            "this company."
+                        )
+                    else:
+                        intrinsic_value = residual_income_value(
+                            float(book_value_per_share),
+                            float(return_on_equity),
+                            discount_rate,
+                            terminal_growth,
+                        )
+
+                        st.write(
+                            f"- Book value per share: ${float(book_value_per_share):,.2f}\n"
+                            f"- Return on equity: {return_on_equity:.2%}\n"
+                            f"- Cost of equity: {discount_rate:.2%}\n"
+                            f"- Long-run growth: {terminal_growth:.2%}\n"
+                            "- Justified price-to-book: "
+                            f"{intrinsic_value / float(book_value_per_share):.2f}x"
+                        )
+
+                        show_intrinsic_value(
+                            intrinsic_value, ticker_input, current_price
+                        )
+
+                elif base_fcf is None or shares is None:
+                    st.error(
+                        "Insufficient free cash flow or share data "
+                        "to calculate a valuation."
+                    )
+
+                elif base_fcf <= 0:
+                    show_ev_multiple_valuation(
+                        ticker=ticker_input,
+                        info=info,
+                        financials=financials,
+                        cashflow=cashflow,
+                        market_cap=market_cap,
+                        net_claims=net_claims,
+                        shares=shares,
+                        current_price=current_price,
+                    )
+
+                elif discount_rate <= terminal_growth:
+                    st.error(
+                        "Discount rate must exceed terminal growth."
+                    )
+
+                else:
+
+                    dcf = calculate_dcf(
+                        free_cash_flow=base_fcf,
+                        shares_outstanding=shares,
+                        net_claims=net_claims,
+                        growth_rate=growth_rate,
+                        discount_rate=discount_rate,
+                        terminal_growth=terminal_growth
                     )
 
                     show_intrinsic_value(
-                        intrinsic_value, ticker_input, current_price
+                        dcf["intrinsic_value_per_share"], ticker_input,
+                        current_price
                     )
 
-            elif base_fcf is None or shares is None:
-                st.error(
-                    "Insufficient free cash flow or share data "
-                    "to calculate a valuation."
+                    st.caption(
+                        f"Terminal value is {dcf['terminal_value_share']:.0%} "
+                        "of enterprise value. The higher this is, the more "
+                        "the result depends on the long-run assumptions."
+                    )
+
+                    projection_chart = go.Figure()
+
+                    projection_chart.add_trace(
+                        go.Bar(
+                            x=[
+                                f"Year {year}"
+                                for year in range(1, PROJECTION_YEARS + 1)
+                            ],
+                            y=dcf["projected_cash_flows"],
+                            customdata=dcf["growth_rates"],
+                            hovertemplate=(
+                                "%{x}: $%{y:,.0f}<br>"
+                                "Growth: %{customdata:.1%}<extra></extra>"
+                            ),
+                            name="Projected Free Cash Flow"
+                        )
+                    )
+
+                    projection_chart.update_layout(
+                        template="plotly_dark",
+                        height=350
+                    )
+
+                    st.plotly_chart(
+                        projection_chart,
+                        use_container_width=True
+                    )
+
+        else:
+
+            # ====================================================
+            # HOLDINGS TAB (ETFs and mutual funds)
+            # ====================================================
+
+            # The Growth tab's market-expected return: CAPM on the fund's
+            # beta, the same formula the Valuation tab uses for stocks
+            fund_beta = float(beta) if beta is not None else 1.0
+            wacc_details = {
+                "Cost of equity": (
+                    get_risk_free_rate() + fund_beta * EQUITY_RISK_PREMIUM
+                )
+            }
+
+            with tab_holdings:
+
+                st.subheader("Fund Facts")
+
+                def fund_pct(key, scale=1.0, signed=False):
+                    value = safe_value(info, key)
+                    if value is None:
+                        return "N/A"
+                    value = float(value) * scale
+                    return f"{value:+.2%}" if signed else f"{value:.2%}"
+
+                f1, f2, f3, f4 = st.columns(4)
+                f1.metric(
+                    "Expense ratio",
+                    f"{fund_expense:.2%}"
+                    if fund_expense is not None and pd.notna(fund_expense)
+                    else "N/A",
+                    delta=(
+                        f"{fund_expense - fund_expense_category:+.2%} "
+                        "vs category avg"
+                        if fund_expense is not None
+                        and fund_expense_category is not None
+                        and pd.notna(fund_expense)
+                        and pd.notna(fund_expense_category)
+                        else None
+                    ),
+                    delta_color="inverse",
+                    help="Lower is better: this comes out of your return "
+                         "every year.",
+                )
+                f2.metric("Net assets", format_number(fund_assets))
+                f3.metric(
+                    "Yield",
+                    f"{fund_yield:.2%}" if fund_yield is not None else "N/A",
                 )
 
-            elif base_fcf <= 0:
-                show_ev_multiple_valuation(
-                    ticker=ticker_input,
-                    info=info,
-                    financials=financials,
-                    cashflow=cashflow,
-                    market_cap=market_cap,
-                    net_claims=net_claims,
-                    shares=shares,
-                    current_price=current_price,
-                )
-
-            elif discount_rate <= terminal_growth:
-                st.error(
-                    "Discount rate must exceed terminal growth."
-                )
-
-            else:
-
-                dcf = calculate_dcf(
-                    free_cash_flow=base_fcf,
-                    shares_outstanding=shares,
-                    net_claims=net_claims,
-                    growth_rate=growth_rate,
-                    discount_rate=discount_rate,
-                    terminal_growth=terminal_growth
-                )
-
-                show_intrinsic_value(
-                    dcf["intrinsic_value_per_share"], ticker_input,
-                    current_price
-                )
-
-                st.caption(
-                    f"Terminal value is {dcf['terminal_value_share']:.0%} "
-                    "of enterprise value. The higher this is, the more "
-                    "the result depends on the long-run assumptions."
-                )
-
-                projection_chart = go.Figure()
-
-                projection_chart.add_trace(
-                    go.Bar(
-                        x=[
-                            f"Year {year}"
-                            for year in range(1, PROJECTION_YEARS + 1)
-                        ],
-                        y=dcf["projected_cash_flows"],
-                        customdata=dcf["growth_rates"],
-                        hovertemplate=(
-                            "%{x}: $%{y:,.0f}<br>"
-                            "Growth: %{customdata:.1%}<extra></extra>"
+                if fund_nav and current_price:
+                    premium = current_price / float(fund_nav) - 1
+                    f4.metric(
+                        "Price vs NAV",
+                        f"{premium:+.2%}",
+                        help=(
+                            f"NAV ${float(fund_nav):,.2f}. Positive = "
+                            "trading at a premium to the value of its "
+                            "holdings, negative = a discount. NAV is "
+                            "struck once a day, so intraday gaps are "
+                            "normal."
                         ),
-                        name="Projected Free Cash Flow"
                     )
+                else:
+                    f4.metric("Price vs NAV", "N/A")
+
+                f1, f2, f3, f4 = st.columns(4)
+                # Yahoo quotes YTD return in percent, the averages as
+                # fractions
+                f1.metric("YTD return", fund_pct("ytdReturn", 0.01, True))
+                f2.metric(
+                    "3-year avg return",
+                    fund_pct("threeYearAverageReturn", signed=True),
+                )
+                f3.metric(
+                    "5-year avg return",
+                    fund_pct("fiveYearAverageReturn", signed=True),
+                )
+                f4.metric(
+                    "Beta (3-year)",
+                    f"{float(beta):.2f}" if beta is not None else "N/A",
                 )
 
-                projection_chart.update_layout(
-                    template="plotly_dark",
-                    height=350
+                turnover = None
+                if operations is not None and not operations.empty:
+                    if "Annual Holdings Turnover" in operations.index:
+                        turnover = pd.to_numeric(
+                            operations.loc["Annual Holdings Turnover"].iloc[0],
+                            errors="coerce",
+                        )
+                inception = safe_value(info, "fundInceptionDate")
+                st.caption(
+                    "Holdings turnover: "
+                    + (
+                        f"{turnover:.0%} a year"
+                        if turnover is not None and pd.notna(turnover)
+                        else "N/A"
+                    )
+                    + " · Inception: "
+                    + (
+                        datetime.fromtimestamp(int(inception)).strftime(
+                            "%b %d, %Y"
+                        )
+                        if inception else "N/A"
+                    )
+                    + f" · Fund family: {safe_value(info, 'fundFamily', 'N/A')}"
                 )
 
-                st.plotly_chart(
-                    projection_chart,
-                    use_container_width=True
-                )
+                # ---- Top holdings ----
+
+                top = fund_data.get("top_holdings")
+                if top is not None and not top.empty:
+                    st.subheader("Top Holdings")
+
+                    top = top.copy()
+                    top["Holding Percent"] = pd.to_numeric(
+                        top["Holding Percent"], errors="coerce"
+                    )
+                    concentration = top["Holding Percent"].sum()
+                    st.caption(
+                        f"The top {len(top)} holdings make up "
+                        f"{concentration:.1%} of the fund."
+                    )
+
+                    ordered = top.sort_values("Holding Percent")
+                    holdings_chart = go.Figure(
+                        go.Bar(
+                            x=ordered["Holding Percent"],
+                            y=[
+                                f"{name} ({symbol})"
+                                for symbol, name in zip(
+                                    ordered.index, ordered["Name"]
+                                )
+                            ],
+                            orientation="h",
+                            marker_color=COLOR_PRICE,
+                            text=[
+                                f"{v:.1%}" for v in ordered["Holding Percent"]
+                            ],
+                            textposition="outside",
+                            hovertemplate="%{y}: %{x:.2%}<extra></extra>",
+                        )
+                    )
+                    dark_layout(
+                        holdings_chart,
+                        height=max(300, 34 * len(ordered) + 80),
+                        hovermode="closest",
+                        showlegend=False,
+                        xaxis_tickformat=".0%",
+                    )
+                    st.plotly_chart(holdings_chart, use_container_width=True)
+
+                    pick_col, button_col = st.columns([3, 1])
+                    holding_pick = pick_col.selectbox(
+                        "Analyze a holding",
+                        list(top.index),
+                        format_func=lambda s: f"{s} · {top.loc[s, 'Name']}",
+                        key="holding_pick",
+                    )
+                    button_col.button(
+                        "Open",
+                        on_click=open_ticker,
+                        args=(holding_pick,),
+                        use_container_width=True,
+                        key="open_holding",
+                    )
+
+                # ---- Sector and asset allocation ----
+
+                def weight_chart(weights, title):
+                    series = pd.Series(weights, dtype=float).dropna()
+                    series = series[series != 0].sort_values()
+                    if series.empty:
+                        return
+                    labels = [
+                        k.replace("Position", "")
+                        .replace("_", " ")
+                        .replace("realestate", "real estate")
+                        .title()
+                        for k in series.index
+                    ]
+                    fig = go.Figure(
+                        go.Bar(
+                            x=series.values,
+                            y=labels,
+                            orientation="h",
+                            marker_color=COLOR_PRICE,
+                            text=[f"{v:.1%}" for v in series.values],
+                            textposition="outside",
+                            hovertemplate="%{y}: %{x:.2%}<extra></extra>",
+                        )
+                    )
+                    dark_layout(
+                        fig,
+                        height=max(240, 32 * len(series) + 90),
+                        title=title,
+                        hovermode="closest",
+                        showlegend=False,
+                        xaxis_tickformat=".0%",
+                    )
+                    st.plotly_chart(fig, use_container_width=True)
+
+                sectors = fund_data.get("sector_weightings") or {}
+                assets = fund_data.get("asset_classes") or {}
+                ratings = fund_data.get("bond_ratings") or {}
+                # Equity funds come back as {'us_government': 0.0}
+                if not any(float(v or 0) for v in ratings.values()):
+                    ratings = {}
+
+                if sectors or assets:
+                    st.subheader("Allocation")
+                    left, right = st.columns(2)
+                    with left:
+                        weight_chart(sectors, "Sector weights")
+                    with right:
+                        weight_chart(assets, "Asset classes")
+
+                # ---- Bond funds ----
+
+                if ratings:
+                    st.subheader("Credit Quality")
+                    # Yahoo reports the government share alongside the
+                    # rating buckets (it overlaps them), so show it apart
+                    government = ratings.get("us_government")
+                    rating_buckets = {
+                        k.upper().replace("_", " "): v
+                        for k, v in ratings.items()
+                        if k != "us_government"
+                    }
+                    if government is not None:
+                        st.caption(
+                            f"US government bonds: {float(government):.1%} "
+                            "of the fund (overlaps the rating buckets)."
+                        )
+                    if any(float(v) < 0 for v in rating_buckets.values()):
+                        st.caption(
+                            "⚠️ Yahoo reports a negative weight in at "
+                            "least one bucket, usually from short or "
+                            "derivative positions. Shown as reported."
+                        )
+                    weight_chart(rating_buckets, "Bond ratings")
+
+                bond_stats = fund_data.get("bond_holdings")
+                if bond_stats is not None and not bond_stats.empty:
+                    duration = pd.to_numeric(
+                        bond_stats.iloc[:, 0], errors="coerce"
+                    )
+                    b1, b2, _, _ = st.columns(4)
+                    if pd.notna(duration.get("Duration")):
+                        b1.metric(
+                            "Duration (years)",
+                            f"{duration['Duration']:.2f}",
+                            help=(
+                                "Roughly the % price drop for a 1-point "
+                                "rise in interest rates."
+                            ),
+                        )
+                    if pd.notna(duration.get("Maturity")):
+                        b2.metric(
+                            "Avg maturity (years)",
+                            f"{duration['Maturity']:.2f}",
+                        )
+
+                # ---- Valuation of the holdings ----
+
+                equity_stats = fund_data.get("equity_holdings")
+                if equity_stats is not None and not equity_stats.empty:
+                    raw = pd.to_numeric(
+                        equity_stats.iloc[:, 0], errors="coerce"
+                    )
+                    ratio_rows = [
+                        "Price/Earnings", "Price/Book",
+                        "Price/Sales", "Price/Cashflow",
+                    ]
+                    rows = []
+                    for name in ratio_rows:
+                        value = raw.get(name)
+                        # Bond funds report 0.0 placeholders, not data
+                        if value is None or pd.isna(value) or value == 0:
+                            continue
+                        rows.append({
+                            "Ratio": name,
+                            "Yahoo raw value": value,
+                            "As a multiple": (
+                                1 / value if value else None
+                            ),
+                        })
+                    if rows:
+                        st.subheader("Valuation of Holdings")
+                        st.dataframe(
+                            pd.DataFrame(rows),
+                            hide_index=True,
+                            use_container_width=True,
+                            column_config={
+                                "Yahoo raw value": st.column_config.NumberColumn(
+                                    format="%.4f"
+                                ),
+                                "As a multiple": st.column_config.NumberColumn(
+                                    format="%.2fx"
+                                ),
+                            },
+                        )
+                        st.caption(
+                            "⚠️ Yahoo labels these as price ratios but "
+                            "the raw values are their reciprocals "
+                            "(e.g. earnings / price). 'As a multiple' "
+                            "inverts them; check against the fund's "
+                            f"trailing P/E of "
+                            + (
+                                f"{trailing_pe:.2f}."
+                                if trailing_pe else "N/A."
+                            )
+                        )
 
         # ====================================================
         # GROWTH TAB
