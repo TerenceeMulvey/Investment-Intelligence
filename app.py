@@ -3,6 +3,7 @@ import yfinance as yf
 import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import json
 from datetime import datetime
 from pathlib import Path
@@ -965,6 +966,390 @@ def _render_intrinsic_value(intrinsic_value, ticker, fallback_price):
             "estimated intrinsic value."
         )
 
+# TECHNICAL SIGNALS
+# Indicators are computed on the full price history so long windows
+# (the 200-day average) are warmed up before the displayed range starts.
+
+# Dark-mode chart colors (validated categorical + reserved status steps)
+COLOR_PRICE = "#3987e5"
+COLOR_SMA_FAST = "#d95926"
+COLOR_SMA_SLOW = "#9085e9"
+COLOR_BAND = "#c3c2b7"
+COLOR_BENCHMARK = "#c98500"
+COLOR_BUY = "#0ca30c"
+COLOR_SELL = "#d03b3b"
+COLOR_NEUTRAL = "#fab219"
+COLOR_MUTED = "#6b6a64"
+CHART_SURFACE = "#0e1117"
+
+TRADING_DAYS = 252
+BENCHMARK_TICKER = "SPY"
+
+LOOKBACK_OPTIONS = {
+    "6M": pd.DateOffset(months=6),
+    "1Y": pd.DateOffset(years=1),
+    "2Y": pd.DateOffset(years=2),
+    "3Y": pd.DateOffset(years=3),
+    "5Y": None,
+}
+
+SIGNAL_STRATEGIES = {
+    "Composite score": (
+        "Buys when the combined score of all five indicators rises to "
+        "+2 or more, sells when it falls to -2 or less."
+    ),
+    "Trend (50/200-day cross)": (
+        "Golden cross (50-day average crosses above the 200-day) = buy; "
+        "death cross = sell. Slow, catches long trends."
+    ),
+    "Momentum (MACD cross)": (
+        "MACD line crossing above its signal line = buy, below = sell. "
+        "Faster, more signals, more whipsaws."
+    ),
+    "Mean reversion (RSI 30/70)": (
+        "RSI climbing back above 30 (leaving oversold) = buy; dropping "
+        "back below 70 (leaving overbought) = sell."
+    ),
+    "Bollinger Bands": (
+        "Close crossing back above the lower band = buy; back below the "
+        "upper band = sell."
+    ),
+}
+
+COMPOSITE_BUY = 2
+COMPOSITE_SELL = -2
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_benchmark_history(symbol=BENCHMARK_TICKER, period="5y"):
+    try:
+        return yf.Ticker(symbol).history(period=period)
+    except Exception:
+        return pd.DataFrame()
+
+
+def compute_indicators(history):
+    df = history[["Open", "High", "Low", "Close", "Volume"]].copy()
+    close = df["Close"]
+
+    df["SMA50"] = close.rolling(50).mean()
+    df["SMA200"] = close.rolling(200).mean()
+
+    mid = close.rolling(20).mean()
+    std = close.rolling(20).std()
+    df["BB_mid"] = mid
+    df["BB_up"] = mid + 2 * std
+    df["BB_low"] = mid - 2 * std
+    df["BB_pctB"] = (close - df["BB_low"]) / (df["BB_up"] - df["BB_low"])
+
+    # Wilder's RSI (14)
+    delta = close.diff()
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+    avg_gain = gain.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+    rs = avg_gain / avg_loss
+    df["RSI"] = 100 - 100 / (1 + rs)
+
+    # MACD (12, 26, 9)
+    ema12 = close.ewm(span=12, adjust=False).mean()
+    ema26 = close.ewm(span=26, adjust=False).mean()
+    df["MACD"] = ema12 - ema26
+    df["MACD_signal"] = df["MACD"].ewm(span=9, adjust=False).mean()
+    df["MACD_hist"] = df["MACD"] - df["MACD_signal"]
+
+    # Per-indicator states: +1 bullish, -1 bearish, 0 neutral
+    df["state_trend"] = np.sign(df["SMA50"] - df["SMA200"])
+    df["state_price"] = np.sign(close - df["SMA50"])
+    df["state_macd"] = np.sign(df["MACD_hist"])
+    df["state_rsi"] = np.select(
+        [df["RSI"] < 30, df["RSI"] > 70], [1, -1], 0
+    )
+    df["state_bb"] = np.select(
+        [df["BB_pctB"] < 0, df["BB_pctB"] > 1], [1, -1], 0
+    )
+    df["score"] = df[[
+        "state_trend", "state_price", "state_macd", "state_rsi", "state_bb"
+    ]].fillna(0).sum(axis=1)
+    # No score until the slowest indicator has data
+    df.loc[df["SMA200"].isna(), "score"] = np.nan
+
+    return df
+
+
+def _crosses(series, level=0.0):
+    """+1 where series crosses above level, -1 where it crosses below."""
+    above = series > level
+    prev = above.shift(1)
+    valid = series.notna() & series.shift(1).notna()
+    up = above & (prev == False) & valid  # noqa: E712
+    down = (~above) & (prev == True) & valid  # noqa: E712
+    return up.astype(int) - down.astype(int)
+
+
+def alternate_signals(raw):
+    """Keep only buys while flat and sells while long, so markers alternate."""
+    out = pd.Series(0, index=raw.index)
+    long = False
+    for date, sig in raw[raw != 0].items():
+        if sig == 1 and not long:
+            out[date], long = 1, True
+        elif sig == -1 and long:
+            out[date], long = -1, False
+    return out
+
+
+def strategy_signals(ind, strategy):
+    """Event series: +1 buy, -1 sell, 0 nothing (alternating)."""
+    return alternate_signals(_raw_strategy_signals(ind, strategy))
+
+
+def _raw_strategy_signals(ind, strategy):
+    if strategy == "Trend (50/200-day cross)":
+        return _crosses(ind["SMA50"] - ind["SMA200"])
+    if strategy == "Momentum (MACD cross)":
+        return _crosses(ind["MACD_hist"])
+    if strategy == "Mean reversion (RSI 30/70)":
+        buys = _crosses(ind["RSI"], 30) == 1
+        sells = _crosses(ind["RSI"], 70) == -1
+        return buys.astype(int) - sells.astype(int)
+    if strategy == "Bollinger Bands":
+        buys = _crosses(ind["Close"] - ind["BB_low"]) == 1
+        sells = _crosses(ind["Close"] - ind["BB_up"]) == -1
+        return buys.astype(int) - sells.astype(int)
+    # Composite
+    buys = _crosses(ind["score"], COMPOSITE_BUY - 0.5) == 1
+    sells = _crosses(ind["score"], COMPOSITE_SELL + 0.5) == -1
+    return buys.astype(int) - sells.astype(int)
+
+
+def backtest_signals(close, signals, start):
+    """
+    Long after a buy, flat after a sell, trading at the next day's
+    close (no look-ahead). Position carries in from before `start` so
+    the window starts in whatever state the signals had set.
+    """
+    position = signals.replace(0, np.nan).ffill().clip(lower=0).fillna(0)
+    held = position.shift(1).fillna(0)
+    returns = close.pct_change().fillna(0)
+
+    window = close.index >= start
+    strat_returns = (held * returns)[window]
+    hold_returns = returns[window]
+
+    strat_equity = (1 + strat_returns).cumprod()
+    hold_equity = (1 + hold_returns).cumprod()
+
+    # Round trips completed inside the window
+    trades = []
+    entry = None
+    for date, sig in signals[window].items():
+        if sig == 1 and entry is None:
+            entry = close[date]
+        elif sig == -1 and entry is not None:
+            trades.append(close[date] / entry - 1)
+            entry = None
+
+    return {
+        "strategy_equity": strat_equity,
+        "hold_equity": hold_equity,
+        "strategy_return": float(strat_equity.iloc[-1] - 1),
+        "hold_return": float(hold_equity.iloc[-1] - 1),
+        "time_in_market": float(held[window].mean()),
+        "trades": trades,
+        "open_position": bool(position.iloc[-1] > 0),
+    }
+
+
+def current_readings(ind):
+    """The latest value and reading of each indicator."""
+    last = ind.iloc[-1]
+
+    def label(state):
+        return {1: "Bullish", -1: "Bearish"}.get(int(state), "Neutral")
+
+    rows = [
+        (
+            "Trend (50 vs 200-day avg)",
+            f"{last['SMA50']:,.2f} vs {last['SMA200']:,.2f}"
+            if pd.notna(last["SMA200"]) else "N/A",
+            last["state_trend"],
+        ),
+        (
+            "Price vs 50-day avg",
+            f"{(last['Close'] / last['SMA50'] - 1):+.1%}"
+            if pd.notna(last["SMA50"]) else "N/A",
+            last["state_price"],
+        ),
+        (
+            "MACD histogram",
+            f"{last['MACD_hist']:+.2f}",
+            last["state_macd"],
+        ),
+        (
+            "RSI (14)",
+            f"{last['RSI']:.1f}",
+            last["state_rsi"],
+        ),
+        (
+            "Bollinger %B",
+            f"{last['BB_pctB']:.2f}",
+            last["state_bb"],
+        ),
+    ]
+    return pd.DataFrame(
+        [
+            {
+                "Indicator": name,
+                "Value": value,
+                "Reading": label(state if pd.notna(state) else 0),
+                "Score": int(state) if pd.notna(state) else 0,
+            }
+            for name, value, state in rows
+        ]
+    )
+
+
+def signal_verdict(score):
+    if score is None or pd.isna(score):
+        return "N/A", COLOR_MUTED, "⚪"
+    if score >= COMPOSITE_BUY:
+        return "BUY", COLOR_BUY, "🟢"
+    if score <= COMPOSITE_SELL:
+        return "SELL", COLOR_SELL, "🔴"
+    return "HOLD", COLOR_NEUTRAL, "🟡"
+
+
+# QUANTITATIVE ANALYSIS
+
+def to_daily_returns(history):
+    close = history["Close"].dropna()
+    # Strip time zones so a stock and the benchmark align by date
+    close.index = pd.to_datetime(close.index.date)
+    return close.pct_change().dropna()
+
+
+def max_drawdown(returns):
+    wealth = (1 + returns).cumprod()
+    drawdown = wealth / wealth.cummax() - 1
+    return drawdown
+
+
+def quant_metrics(returns, bench_returns, risk_free_rate):
+    rf_daily = (1 + risk_free_rate) ** (1 / TRADING_DAYS) - 1
+    excess = returns - rf_daily
+    years = len(returns) / TRADING_DAYS
+
+    total = float((1 + returns).prod() - 1)
+    cagr = (1 + total) ** (1 / years) - 1 if years > 0 else np.nan
+    vol = float(returns.std() * np.sqrt(TRADING_DAYS))
+
+    sharpe = (
+        float(excess.mean() / returns.std() * np.sqrt(TRADING_DAYS))
+        if returns.std() > 0 else np.nan
+    )
+    downside = np.sqrt((np.minimum(excess, 0) ** 2).mean())
+    sortino = (
+        float(excess.mean() / downside * np.sqrt(TRADING_DAYS))
+        if downside > 0 else np.nan
+    )
+
+    drawdown = max_drawdown(returns)
+    mdd = float(drawdown.min())
+    calmar = cagr / abs(mdd) if mdd < 0 else np.nan
+
+    var_95 = float(np.percentile(returns, 5))
+    cvar_95 = float(returns[returns <= var_95].mean())
+
+    metrics = {
+        "Total return": total,
+        "CAGR": cagr,
+        "Annualized volatility": vol,
+        "Sharpe ratio": sharpe,
+        "Sortino ratio": sortino,
+        "Max drawdown": mdd,
+        "Calmar ratio": calmar,
+        "1-day VaR (95%)": var_95,
+        "1-day CVaR (95%)": cvar_95,
+        "Skewness": float(returns.skew()),
+        "Excess kurtosis": float(returns.kurt()),
+        "Positive days": float((returns > 0).mean()),
+        "Best day": float(returns.max()),
+        "Worst day": float(returns.min()),
+    }
+
+    # Benchmark-relative statistics on overlapping dates
+    joined = pd.concat(
+        [returns.rename("stock"), bench_returns.rename("bench")],
+        axis=1, join="inner"
+    ).dropna()
+    if len(joined) > 20:
+        s, m = joined["stock"], joined["bench"]
+        beta = float(s.cov(m) / m.var())
+        alpha = float(
+            ((s.mean() - rf_daily) - beta * (m.mean() - rf_daily))
+            * TRADING_DAYS
+        )
+        corr = float(s.corr(m))
+        active = s - m
+        tracking_error = float(active.std() * np.sqrt(TRADING_DAYS))
+        info_ratio = (
+            float(active.mean() * TRADING_DAYS / tracking_error)
+            if tracking_error > 0 else np.nan
+        )
+        metrics.update({
+            "Beta (vs SPY)": beta,
+            "Alpha (annualized)": alpha,
+            "Correlation (vs SPY)": corr,
+            "R-squared": corr ** 2,
+            "Tracking error": tracking_error,
+            "Information ratio": info_ratio,
+        })
+
+    return metrics, drawdown, joined
+
+
+def monthly_return_table(returns):
+    grouped = (1 + returns).groupby(
+        [returns.index.year, returns.index.month]
+    ).prod() - 1
+    table = grouped.unstack()
+    table = table.reindex(columns=range(1, 13))
+    table.columns = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    yearly = (1 + returns).groupby(returns.index.year).prod() - 1
+    table["Year"] = yearly
+    return table
+
+
+def monte_carlo_paths(start_price, returns, days=TRADING_DAYS,
+                      n_paths=2000, seed=42):
+    """Geometric Brownian motion from the window's log-return drift/vol."""
+    log_returns = np.log1p(returns)
+    mu = log_returns.mean()
+    sigma = log_returns.std()
+    rng = np.random.default_rng(seed)
+    shocks = rng.normal(mu, sigma, size=(days, n_paths))
+    paths = start_price * np.exp(np.cumsum(shocks, axis=0))
+    return np.vstack([np.full(n_paths, start_price), paths])
+
+
+def dark_layout(fig, height, **kwargs):
+    layout = dict(
+        template="plotly_dark",
+        height=height,
+        hovermode="x unified",
+        margin=dict(l=10, r=10, t=60, b=10),
+        legend=dict(orientation="h", y=1.02, yanchor="bottom", x=0),
+    )
+    layout.update(kwargs)
+    fig.update_layout(**layout)
+    fig.update_xaxes(gridcolor="#262624")
+    fig.update_yaxes(gridcolor="#262624")
+    return fig
+
 # SIDEBAR
 
 # STARRED TICKERS
@@ -1302,8 +1687,10 @@ if ticker_input:
         # TABS
         # ====================================================
 
-        tab1, tab2, tab3, tab4 = st.tabs([
+        tab1, tab_signals, tab_quant, tab2, tab3, tab4 = st.tabs([
             "Overview",
+            "Buy/Sell Signals",
+            "Quant Analysis",
             "Financials",
             "Valuation",
             "Growth"
@@ -1904,6 +2291,901 @@ if ticker_input:
             st.plotly_chart(
                 growth_chart,
                 use_container_width=True
+            )
+
+        # ====================================================
+        # BUY / SELL SIGNALS TAB
+        # ====================================================
+
+        with tab_signals:
+
+            st.subheader("Buy / Sell Signals")
+
+            ind = compute_indicators(history)
+
+            ctrl1, ctrl2 = st.columns([1, 2])
+            signal_range = ctrl1.radio(
+                "Chart range",
+                list(LOOKBACK_OPTIONS),
+                index=1,
+                horizontal=True,
+                key="signal_lookback",
+            )
+            strategy = ctrl2.selectbox(
+                "Signal strategy (markers on the chart)",
+                list(SIGNAL_STRATEGIES),
+                key="signal_strategy",
+            )
+            st.caption(SIGNAL_STRATEGIES[strategy])
+
+            offset = LOOKBACK_OPTIONS[signal_range]
+            view_start = (
+                ind.index[-1] - offset if offset is not None
+                else ind.index[0]
+            )
+            view = ind[ind.index >= view_start]
+            signals = strategy_signals(ind, strategy)
+            view_signals = signals.loc[view.index]
+            buy_points = view[view_signals == 1]
+            sell_points = view[view_signals == -1]
+
+            # ---- Current verdict ----
+
+            score = ind["score"].iloc[-1]
+            verdict, _, icon = signal_verdict(score)
+
+            v1, v2, v3 = st.columns(3)
+            v1.metric(
+                "Technical signal (today)",
+                f"{icon} {verdict}",
+                help=(
+                    f"BUY when the composite score is +{COMPOSITE_BUY} "
+                    f"or higher, SELL at {COMPOSITE_SELL} or lower, "
+                    "HOLD in between."
+                ),
+            )
+            v2.metric(
+                "Composite score",
+                f"{score:+.0f} of ±5" if pd.notna(score) else "N/A",
+                help=(
+                    "Sum of five indicator readings, each +1 bullish, "
+                    "-1 bearish or 0 neutral."
+                ),
+            )
+
+            events = signals[signals != 0]
+            if not events.empty:
+                event_date = events.index[-1]
+                event_sig = int(events.iloc[-1])
+                event_price = float(ind["Close"].loc[event_date])
+                since = float(ind["Close"].iloc[-1]) / event_price - 1
+                v3.metric(
+                    "Last signal from this strategy",
+                    f"{'Buy' if event_sig == 1 else 'Sell'} · "
+                    f"{event_date:%b %d, %Y}",
+                    delta=f"{since:+.1%} price move since",
+                    delta_color="normal" if event_sig == 1 else "inverse",
+                    help=(
+                        "Green means the price has moved in the "
+                        "signal's favour since it fired."
+                    ),
+                )
+            else:
+                v3.metric("Last signal from this strategy", "None yet")
+
+            # ---- Price + indicator chart ----
+
+            signal_chart = make_subplots(
+                rows=4,
+                cols=1,
+                shared_xaxes=True,
+                vertical_spacing=0.04,
+                row_heights=[0.5, 0.16, 0.17, 0.17],
+                subplot_titles=(
+                    "Price with buy / sell signals",
+                    "RSI (14)",
+                    "MACD (12, 26, 9)",
+                    "Composite score",
+                ),
+            )
+
+            # Bollinger band envelope
+            signal_chart.add_trace(
+                go.Scatter(
+                    x=view.index, y=view["BB_up"],
+                    line=dict(width=0), showlegend=False,
+                    hoverinfo="skip",
+                ),
+                row=1, col=1,
+            )
+            signal_chart.add_trace(
+                go.Scatter(
+                    x=view.index, y=view["BB_low"],
+                    line=dict(width=0),
+                    fill="tonexty",
+                    fillcolor="rgba(195, 194, 183, 0.12)",
+                    name="Bollinger Bands (20, 2σ)",
+                    hoverinfo="skip",
+                ),
+                row=1, col=1,
+            )
+            signal_chart.add_trace(
+                go.Scatter(
+                    x=view.index, y=view["Close"],
+                    name="Close",
+                    line=dict(color=COLOR_PRICE, width=2),
+                    hovertemplate="$%{y:,.2f}",
+                ),
+                row=1, col=1,
+            )
+            signal_chart.add_trace(
+                go.Scatter(
+                    x=view.index, y=view["SMA50"],
+                    name="50-day avg",
+                    line=dict(color=COLOR_SMA_FAST, width=1.5),
+                    hovertemplate="$%{y:,.2f}",
+                ),
+                row=1, col=1,
+            )
+            signal_chart.add_trace(
+                go.Scatter(
+                    x=view.index, y=view["SMA200"],
+                    name="200-day avg",
+                    line=dict(color=COLOR_SMA_SLOW, width=1.5),
+                    hovertemplate="$%{y:,.2f}",
+                ),
+                row=1, col=1,
+            )
+            signal_chart.add_trace(
+                go.Scatter(
+                    x=buy_points.index, y=buy_points["Close"],
+                    mode="markers",
+                    name="▲ Buy",
+                    marker=dict(
+                        symbol="triangle-up", size=13, color=COLOR_BUY,
+                        line=dict(color=CHART_SURFACE, width=2),
+                    ),
+                    hovertemplate="BUY at $%{y:,.2f}<extra></extra>",
+                ),
+                row=1, col=1,
+            )
+            signal_chart.add_trace(
+                go.Scatter(
+                    x=sell_points.index, y=sell_points["Close"],
+                    mode="markers",
+                    name="▼ Sell",
+                    marker=dict(
+                        symbol="triangle-down", size=13, color=COLOR_SELL,
+                        line=dict(color=CHART_SURFACE, width=2),
+                    ),
+                    hovertemplate="SELL at $%{y:,.2f}<extra></extra>",
+                ),
+                row=1, col=1,
+            )
+
+            # RSI with overbought / oversold zones
+            signal_chart.add_hrect(
+                y0=70, y1=100, row=2, col=1,
+                fillcolor=COLOR_SELL, opacity=0.08, line_width=0,
+            )
+            signal_chart.add_hrect(
+                y0=0, y1=30, row=2, col=1,
+                fillcolor=COLOR_BUY, opacity=0.08, line_width=0,
+            )
+            signal_chart.add_trace(
+                go.Scatter(
+                    x=view.index, y=view["RSI"],
+                    name="RSI",
+                    line=dict(color=COLOR_PRICE, width=1.5),
+                    showlegend=False,
+                    hovertemplate="%{y:.1f}",
+                ),
+                row=2, col=1,
+            )
+            for level in (30, 70):
+                signal_chart.add_hline(
+                    y=level, row=2, col=1,
+                    line=dict(color=COLOR_MUTED, width=1, dash="dot"),
+                )
+
+            # MACD
+            signal_chart.add_trace(
+                go.Bar(
+                    x=view.index, y=view["MACD_hist"],
+                    name="MACD histogram",
+                    marker_color=np.where(
+                        view["MACD_hist"] >= 0, COLOR_BUY, COLOR_SELL
+                    ),
+                    showlegend=False,
+                    hovertemplate="%{y:+.2f}",
+                ),
+                row=3, col=1,
+            )
+            signal_chart.add_trace(
+                go.Scatter(
+                    x=view.index, y=view["MACD"],
+                    name="MACD",
+                    line=dict(color=COLOR_PRICE, width=1.5),
+                    showlegend=False,
+                    hovertemplate="%{y:.2f}",
+                ),
+                row=3, col=1,
+            )
+            signal_chart.add_trace(
+                go.Scatter(
+                    x=view.index, y=view["MACD_signal"],
+                    name="MACD signal",
+                    line=dict(color=COLOR_SMA_FAST, width=1.5),
+                    showlegend=False,
+                    hovertemplate="%{y:.2f}",
+                ),
+                row=3, col=1,
+            )
+
+            # Composite score
+            score_colors = np.select(
+                [
+                    view["score"] >= COMPOSITE_BUY,
+                    view["score"] <= COMPOSITE_SELL,
+                ],
+                [COLOR_BUY, COLOR_SELL],
+                COLOR_MUTED,
+            )
+            signal_chart.add_trace(
+                go.Bar(
+                    x=view.index, y=view["score"],
+                    name="Composite score",
+                    marker_color=score_colors,
+                    showlegend=False,
+                    hovertemplate="%{y:+.0f}",
+                ),
+                row=4, col=1,
+            )
+            for level in (COMPOSITE_BUY, COMPOSITE_SELL):
+                signal_chart.add_hline(
+                    y=level, row=4, col=1,
+                    line=dict(color=COLOR_MUTED, width=1, dash="dot"),
+                )
+
+            dark_layout(signal_chart, height=900, bargap=0)
+            signal_chart.update_yaxes(title_text="Price ($)", row=1, col=1)
+            signal_chart.update_yaxes(range=[0, 100], row=2, col=1)
+            signal_chart.update_yaxes(range=[-5.5, 5.5], row=4, col=1)
+            signal_chart.update_xaxes(
+                rangebreaks=[dict(bounds=["sat", "mon"])]
+            )
+
+            st.plotly_chart(signal_chart, use_container_width=True)
+
+            # ---- Indicator readings ----
+
+            st.markdown("**Today's indicator readings**")
+            readings = current_readings(ind)
+            st.dataframe(
+                readings.assign(
+                    Reading=readings["Reading"].map({
+                        "Bullish": "🟢 Bullish",
+                        "Bearish": "🔴 Bearish",
+                        "Neutral": "🟡 Neutral",
+                    }),
+                    Score=readings["Score"].map("{:+d}".format),
+                ),
+                hide_index=True,
+                use_container_width=True,
+            )
+
+            with st.expander("How to read this chart"):
+                st.write(
+                    "- **▲ green / ▼ red markers** are the buy and sell "
+                    "points of the strategy chosen above.\n"
+                    "- **Moving averages**: price above a rising 200-day "
+                    "average is a long-term uptrend. The 50-day crossing "
+                    "above the 200-day is a *golden cross*; crossing "
+                    "below is a *death cross*.\n"
+                    "- **Bollinger Bands**: the shaded envelope is ±2 "
+                    "standard deviations around the 20-day average. "
+                    "Closes outside it are statistically stretched.\n"
+                    "- **RSI** above 70 (red zone) is overbought, below "
+                    "30 (green zone) is oversold.\n"
+                    "- **MACD** histogram above zero means short-term "
+                    "momentum is beating longer-term momentum.\n"
+                    "- **Composite score** adds up all five readings. "
+                    f"+{COMPOSITE_BUY} or more is a BUY, "
+                    f"{COMPOSITE_SELL} or less is a SELL."
+                )
+                st.caption(
+                    "Technical signals describe price behaviour only. "
+                    "They are not a forecast or investment advice. "
+                    "Combine them with the Valuation tab."
+                )
+
+            # ---- Backtest ----
+
+            st.subheader("Do the signals work? Backtest")
+            st.caption(
+                f"Long after each buy, in cash after each sell, trading "
+                f"at the next day's close, over the {signal_range} chart "
+                "range. Excludes trading costs and taxes."
+            )
+
+            bt = backtest_signals(ind["Close"], signals, view.index[0])
+            trades = bt["trades"]
+            win_rate = (
+                sum(t > 0 for t in trades) / len(trades)
+                if trades else None
+            )
+
+            b1, b2, b3, b4 = st.columns(4)
+            b1.metric(
+                "Strategy return",
+                f"{bt['strategy_return']:+.1%}",
+                delta=(
+                    f"{bt['strategy_return'] - bt['hold_return']:+.1%} "
+                    "vs buy & hold"
+                ),
+            )
+            b2.metric("Buy & hold return", f"{bt['hold_return']:+.1%}")
+            b3.metric("Time in market", f"{bt['time_in_market']:.0%}")
+            b4.metric(
+                "Completed trades",
+                f"{len(trades)}",
+                delta=(
+                    f"{win_rate:.0%} winners"
+                    if win_rate is not None else None
+                ),
+                delta_color="off",
+            )
+
+            bt_chart = go.Figure()
+            bt_chart.add_trace(
+                go.Scatter(
+                    x=bt["strategy_equity"].index,
+                    y=bt["strategy_equity"] * 10000,
+                    name=f"{strategy} strategy",
+                    line=dict(color=COLOR_PRICE, width=2),
+                    hovertemplate="$%{y:,.0f}",
+                )
+            )
+            bt_chart.add_trace(
+                go.Scatter(
+                    x=bt["hold_equity"].index,
+                    y=bt["hold_equity"] * 10000,
+                    name="Buy & hold",
+                    line=dict(color=COLOR_BENCHMARK, width=2),
+                    hovertemplate="$%{y:,.0f}",
+                )
+            )
+            dark_layout(
+                bt_chart, height=360,
+                title="Growth of $10,000",
+                yaxis_title="Value ($)",
+            )
+            st.plotly_chart(bt_chart, use_container_width=True)
+
+            # Every strategy side by side over the same window
+            comparison = []
+            for name in SIGNAL_STRATEGIES:
+                sigs = strategy_signals(ind, name)
+                result = backtest_signals(ind["Close"], sigs, view.index[0])
+                done = result["trades"]
+                last_events = sigs[sigs != 0]
+                comparison.append({
+                    "Strategy": name,
+                    "Return": result["strategy_return"],
+                    "vs Buy & hold": (
+                        result["strategy_return"] - result["hold_return"]
+                    ),
+                    "Trades": len(done),
+                    "Win rate": (
+                        sum(t > 0 for t in done) / len(done)
+                        if done else None
+                    ),
+                    "Time in market": result["time_in_market"],
+                    "Current position": (
+                        "🟢 Long" if result["open_position"]
+                        else "⚪ Cash"
+                    ),
+                    "Last signal": (
+                        f"{'Buy' if last_events.iloc[-1] == 1 else 'Sell'}"
+                        f" · {last_events.index[-1]:%b %d, %Y}"
+                        if not last_events.empty else "None"
+                    ),
+                })
+
+            st.markdown("**All strategies over this range**")
+            st.dataframe(
+                pd.DataFrame(comparison),
+                hide_index=True,
+                use_container_width=True,
+                column_config={
+                    "Return": st.column_config.NumberColumn(format="percent"),
+                    "vs Buy & hold": st.column_config.NumberColumn(
+                        format="percent"
+                    ),
+                    "Win rate": st.column_config.NumberColumn(
+                        format="percent"
+                    ),
+                    "Time in market": st.column_config.NumberColumn(
+                        format="percent"
+                    ),
+                },
+            )
+            st.caption(
+                "Past signal performance does not guarantee future "
+                "results. A strategy that beat buy & hold here may have "
+                "been fitted to this stock's history by luck."
+            )
+
+        # ====================================================
+        # QUANT ANALYSIS TAB
+        # ====================================================
+
+        with tab_quant:
+
+            st.subheader("Quantitative Analysis")
+
+            quant_range = st.radio(
+                "Analysis window",
+                ["1Y", "2Y", "3Y", "5Y"],
+                index=2,
+                horizontal=True,
+                key="quant_lookback",
+            )
+
+            returns_all = to_daily_returns(history)
+            bench_history = get_benchmark_history()
+            bench_all = (
+                to_daily_returns(bench_history)
+                if not bench_history.empty
+                else pd.Series(dtype=float)
+            )
+
+            q_offset = LOOKBACK_OPTIONS[quant_range]
+            q_start = (
+                returns_all.index[-1] - q_offset
+                if q_offset is not None
+                else returns_all.index[0]
+            )
+            q_returns = returns_all[returns_all.index > q_start]
+            q_bench = bench_all[bench_all.index > q_start]
+
+            rf_rate = get_risk_free_rate()
+            metrics, drawdown, joined = quant_metrics(
+                q_returns, q_bench, rf_rate
+            )
+
+            def pct(key, signed=False):
+                value = metrics.get(key)
+                if value is None or pd.isna(value):
+                    return "N/A"
+                return f"{value:+.2%}" if signed else f"{value:.2%}"
+
+            def ratio(key):
+                value = metrics.get(key)
+                if value is None or pd.isna(value):
+                    return "N/A"
+                return f"{value:.2f}"
+
+            st.caption(
+                f"{len(q_returns):,} trading days · risk-free rate "
+                f"{rf_rate:.2%} (10-year Treasury) · benchmark "
+                f"{BENCHMARK_TICKER}"
+            )
+
+            st.markdown("**Return and risk**")
+            q1, q2, q3, q4 = st.columns(4)
+            q1.metric("Total return", pct("Total return", True))
+            q2.metric(
+                "CAGR", pct("CAGR", True),
+                help="Compound annual growth rate over the window.",
+            )
+            q3.metric(
+                "Annualized volatility", pct("Annualized volatility"),
+                help="Standard deviation of daily returns × √252.",
+            )
+            q4.metric(
+                "Max drawdown", pct("Max drawdown"),
+                help="Largest peak-to-trough fall in the window.",
+            )
+
+            st.markdown("**Risk-adjusted performance**")
+            q1, q2, q3, q4 = st.columns(4)
+            q1.metric(
+                "Sharpe ratio", ratio("Sharpe ratio"),
+                help=(
+                    "Excess return per unit of total volatility. "
+                    "Above 1 is good, above 2 is excellent."
+                ),
+            )
+            q2.metric(
+                "Sortino ratio", ratio("Sortino ratio"),
+                help=(
+                    "Like Sharpe but only penalizes downside "
+                    "volatility."
+                ),
+            )
+            q3.metric(
+                "Calmar ratio", ratio("Calmar ratio"),
+                help="CAGR divided by the size of the max drawdown.",
+            )
+            q4.metric(
+                "Information ratio", ratio("Information ratio"),
+                help=(
+                    "Excess return over SPY per unit of tracking "
+                    "error. Measures consistency of outperformance."
+                ),
+            )
+
+            st.markdown("**Market sensitivity (vs SPY)**")
+            q1, q2, q3, q4 = st.columns(4)
+            q1.metric(
+                "Beta", ratio("Beta (vs SPY)"),
+                help=(
+                    "How much the stock moves per 1% move in the "
+                    "market, computed from daily returns in this window."
+                ),
+            )
+            q2.metric(
+                "Alpha (annualized)", pct("Alpha (annualized)", True),
+                help=(
+                    "Jensen's alpha: return beyond what beta and the "
+                    "market explain."
+                ),
+            )
+            q3.metric(
+                "Correlation", ratio("Correlation (vs SPY)"),
+                help=(
+                    "R-squared " + ratio("R-squared")
+                    + ": the share of daily moves explained by the "
+                    "market."
+                ),
+            )
+            q4.metric(
+                "Tracking error", pct("Tracking error"),
+                help="Annualized volatility of the return gap vs SPY.",
+            )
+
+            st.markdown("**Tail risk and distribution**")
+            q1, q2, q3, q4 = st.columns(4)
+            q1.metric(
+                "1-day VaR (95%)", pct("1-day VaR (95%)"),
+                help=(
+                    "On 95% of days the loss was no worse than this "
+                    "(historical)."
+                ),
+            )
+            q2.metric(
+                "1-day CVaR (95%)", pct("1-day CVaR (95%)"),
+                help="Average loss on the worst 5% of days.",
+            )
+            q3.metric(
+                "Skewness", ratio("Skewness"),
+                help=(
+                    "Negative = larger down days than up days; "
+                    "positive = occasional big up days."
+                ),
+            )
+            q4.metric(
+                "Excess kurtosis", ratio("Excess kurtosis"),
+                help=(
+                    "Above 0 means fatter tails (more extreme days) "
+                    "than a normal distribution."
+                ),
+            )
+
+            q1, q2, q3, _ = st.columns(4)
+            q1.metric("Positive days", pct("Positive days"))
+            q2.metric("Best day", pct("Best day", True))
+            q3.metric("Worst day", pct("Worst day", True))
+
+            # ---- Cumulative return vs benchmark ----
+
+            if not joined.empty:
+                cum_chart = go.Figure()
+                cum_chart.add_trace(
+                    go.Scatter(
+                        x=joined.index,
+                        y=(1 + joined["stock"]).cumprod() * 10000,
+                        name=ticker_input,
+                        line=dict(color=COLOR_PRICE, width=2),
+                        hovertemplate="$%{y:,.0f}",
+                    )
+                )
+                cum_chart.add_trace(
+                    go.Scatter(
+                        x=joined.index,
+                        y=(1 + joined["bench"]).cumprod() * 10000,
+                        name=BENCHMARK_TICKER,
+                        line=dict(color=COLOR_BENCHMARK, width=2),
+                        hovertemplate="$%{y:,.0f}",
+                    )
+                )
+                dark_layout(
+                    cum_chart, height=380,
+                    title=f"Growth of $10,000: {ticker_input} vs "
+                          f"{BENCHMARK_TICKER}",
+                    yaxis_title="Value ($)",
+                )
+                st.plotly_chart(cum_chart, use_container_width=True)
+
+            # ---- Drawdown + distribution ----
+
+            left, right = st.columns(2)
+
+            with left:
+                dd_chart = go.Figure()
+                dd_chart.add_trace(
+                    go.Scatter(
+                        x=drawdown.index,
+                        y=drawdown,
+                        fill="tozeroy",
+                        fillcolor="rgba(208, 59, 59, 0.25)",
+                        line=dict(color=COLOR_SELL, width=1.5),
+                        name="Drawdown",
+                        hovertemplate="%{y:.1%}",
+                    )
+                )
+                dark_layout(
+                    dd_chart, height=340,
+                    title="Drawdown from previous peak",
+                    yaxis_tickformat=".0%",
+                    showlegend=False,
+                )
+                st.plotly_chart(dd_chart, use_container_width=True)
+
+            with right:
+                mean_r = q_returns.mean()
+                std_r = q_returns.std()
+                grid = np.linspace(q_returns.min(), q_returns.max(), 200)
+                normal_pdf = (
+                    np.exp(-0.5 * ((grid - mean_r) / std_r) ** 2)
+                    / (std_r * np.sqrt(2 * np.pi))
+                )
+
+                dist_chart = go.Figure()
+                dist_chart.add_trace(
+                    go.Histogram(
+                        x=q_returns,
+                        nbinsx=80,
+                        histnorm="probability density",
+                        marker=dict(
+                            color=COLOR_PRICE,
+                            line=dict(color=CHART_SURFACE, width=1),
+                        ),
+                        name="Daily returns",
+                        hovertemplate="%{x:.2%}<extra></extra>",
+                    )
+                )
+                dist_chart.add_trace(
+                    go.Scatter(
+                        x=grid, y=normal_pdf,
+                        name="Normal distribution",
+                        line=dict(color=COLOR_BENCHMARK, width=2),
+                        hoverinfo="skip",
+                    )
+                )
+                dist_chart.add_vline(
+                    x=metrics["1-day VaR (95%)"],
+                    line=dict(color=COLOR_SELL, width=2, dash="dash"),
+                    annotation_text="VaR 95%",
+                    annotation_position="top left",
+                )
+                dark_layout(
+                    dist_chart, height=340,
+                    title="Daily return distribution",
+                    xaxis_tickformat=".0%",
+                    hovermode="closest",
+                    bargap=0,
+                )
+                st.plotly_chart(dist_chart, use_container_width=True)
+
+            # ---- Rolling statistics ----
+
+            left, right = st.columns(2)
+
+            rolling_vol = (
+                returns_all.rolling(63).std() * np.sqrt(TRADING_DAYS)
+            )
+            rolling_vol = rolling_vol[rolling_vol.index > q_start]
+
+            with left:
+                vol_chart = go.Figure()
+                vol_chart.add_trace(
+                    go.Scatter(
+                        x=rolling_vol.index, y=rolling_vol,
+                        line=dict(color=COLOR_PRICE, width=2),
+                        name="Volatility",
+                        hovertemplate="%{y:.1%}",
+                    )
+                )
+                dark_layout(
+                    vol_chart, height=320,
+                    title="Rolling 3-month volatility (annualized)",
+                    yaxis_tickformat=".0%",
+                    showlegend=False,
+                )
+                st.plotly_chart(vol_chart, use_container_width=True)
+
+            with right:
+                full_join = pd.concat(
+                    [
+                        returns_all.rename("stock"),
+                        bench_all.rename("bench"),
+                    ],
+                    axis=1, join="inner",
+                ).dropna()
+                if not full_join.empty:
+                    rolling_beta = (
+                        full_join["stock"].rolling(126).cov(
+                            full_join["bench"]
+                        )
+                        / full_join["bench"].rolling(126).var()
+                    )
+                    rolling_beta = rolling_beta[rolling_beta.index > q_start]
+
+                    beta_chart = go.Figure()
+                    beta_chart.add_trace(
+                        go.Scatter(
+                            x=rolling_beta.index, y=rolling_beta,
+                            line=dict(color=COLOR_SMA_SLOW, width=2),
+                            name="Beta",
+                            hovertemplate="%{y:.2f}",
+                        )
+                    )
+                    beta_chart.add_hline(
+                        y=1,
+                        line=dict(color=COLOR_MUTED, width=1, dash="dot"),
+                        annotation_text="Market (β = 1)",
+                        annotation_position="bottom right",
+                    )
+                    dark_layout(
+                        beta_chart, height=320,
+                        title=f"Rolling 6-month beta vs {BENCHMARK_TICKER}",
+                        showlegend=False,
+                    )
+                    st.plotly_chart(beta_chart, use_container_width=True)
+                else:
+                    st.info("Benchmark data unavailable for rolling beta.")
+
+            # ---- Monthly returns heatmap ----
+
+            monthly = monthly_return_table(q_returns)
+            month_cols = [c for c in monthly.columns if c != "Year"]
+            year_labels = [
+                f"{year} ({monthly.loc[year, 'Year']:+.1%})"
+                for year in monthly.index
+            ]
+            z = monthly[month_cols].values
+            limit = np.nanmax(np.abs(z)) if np.isfinite(z).any() else 0.1
+
+            heatmap = go.Figure(
+                go.Heatmap(
+                    z=z,
+                    x=month_cols,
+                    y=year_labels,
+                    zmid=0,
+                    zmin=-limit,
+                    zmax=limit,
+                    colorscale=[
+                        [0, COLOR_SELL],
+                        [0.5, "#383835"],
+                        [1, COLOR_PRICE],
+                    ],
+                    text=[
+                        [
+                            f"{v:+.1%}" if pd.notna(v) else ""
+                            for v in row
+                        ]
+                        for row in z
+                    ],
+                    texttemplate="%{text}",
+                    hovertemplate="%{y} %{x}: %{text}<extra></extra>",
+                    xgap=2,
+                    ygap=2,
+                    colorbar=dict(tickformat=".0%"),
+                )
+            )
+            dark_layout(
+                heatmap,
+                height=max(260, 60 * len(year_labels) + 100),
+                title="Monthly returns (year total in brackets)",
+                hovermode="closest",
+            )
+            heatmap.update_yaxes(autorange="reversed")
+            st.plotly_chart(heatmap, use_container_width=True)
+
+            # ---- Monte Carlo ----
+
+            st.subheader("Monte Carlo price simulation (1 year)")
+
+            mc_start = float(current_price or latest_price)
+            paths = monte_carlo_paths(mc_start, q_returns)
+            final = paths[-1]
+            pcts = np.percentile(paths, [5, 25, 50, 75, 95], axis=1)
+            future_dates = pd.bdate_range(
+                start=pd.Timestamp.today().normalize(),
+                periods=paths.shape[0],
+            )
+
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric(
+                "Median price in 1 year",
+                f"${np.median(final):,.2f}",
+                delta=f"{np.median(final) / mc_start - 1:+.1%}",
+            )
+            m2.metric(
+                "5th percentile (bad case)",
+                f"${np.percentile(final, 5):,.2f}",
+                delta=f"{np.percentile(final, 5) / mc_start - 1:+.1%}",
+            )
+            m3.metric(
+                "95th percentile (good case)",
+                f"${np.percentile(final, 95):,.2f}",
+                delta=f"{np.percentile(final, 95) / mc_start - 1:+.1%}",
+            )
+            m4.metric(
+                "Chance of ending higher",
+                f"{(final > mc_start).mean():.0%}",
+            )
+
+            mc_chart = go.Figure()
+            mc_chart.add_trace(
+                go.Scatter(
+                    x=future_dates, y=pcts[4],
+                    line=dict(width=0), showlegend=False,
+                    hoverinfo="skip",
+                )
+            )
+            mc_chart.add_trace(
+                go.Scatter(
+                    x=future_dates, y=pcts[0],
+                    line=dict(width=0), fill="tonexty",
+                    fillcolor="rgba(57, 135, 229, 0.15)",
+                    name="5th–95th percentile",
+                    hoverinfo="skip",
+                )
+            )
+            mc_chart.add_trace(
+                go.Scatter(
+                    x=future_dates, y=pcts[3],
+                    line=dict(width=0), showlegend=False,
+                    hoverinfo="skip",
+                )
+            )
+            mc_chart.add_trace(
+                go.Scatter(
+                    x=future_dates, y=pcts[1],
+                    line=dict(width=0), fill="tonexty",
+                    fillcolor="rgba(57, 135, 229, 0.30)",
+                    name="25th–75th percentile",
+                    hoverinfo="skip",
+                )
+            )
+            mc_chart.add_trace(
+                go.Scatter(
+                    x=future_dates, y=pcts[2],
+                    line=dict(color=COLOR_PRICE, width=2),
+                    name="Median path",
+                    hovertemplate="$%{y:,.2f}",
+                )
+            )
+            mc_chart.add_hline(
+                y=mc_start,
+                line=dict(color=COLOR_MUTED, width=1, dash="dot"),
+                annotation_text=f"Today ${mc_start:,.2f}",
+                annotation_position="top left",
+            )
+            dark_layout(
+                mc_chart, height=400,
+                yaxis_title="Simulated price ($)",
+            )
+            st.plotly_chart(mc_chart, use_container_width=True)
+            st.caption(
+                f"{paths.shape[1]:,} geometric Brownian motion paths "
+                f"using the {quant_range} window's daily drift and "
+                "volatility. Assumes returns are normal and stable, "
+                "which understates the fat tails shown above. "
+                "Illustration only, not a forecast."
             )
 
     except Exception as e:
