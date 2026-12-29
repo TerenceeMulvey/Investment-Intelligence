@@ -1,0 +1,26 @@
+# Security settings live here rather than on the command line, so every
+# way of launching the app (terminal, devcontainer, Streamlit Cloud)
+# gets the same protections. Don't override them with CLI flags.
+
+[server]
+# Reject cross-site requests that forge actions in the app
+enableXsrfProtection = true
+enableCORS = true
+# Nothing in the app takes uploads
+maxUploadSize = 1
+# Don't let the browser auto-open or the server print usage stats
+headless = true
+
+[client]
+# Tracebacks go to the server log only, never to the page
+showErrorDetails = "none"
+# Developer menu (clear cache, settings) on localhost only, hidden when deployed
+toolbarMode = "auto"
+
+[browser]
+gatherUsageStats = false
+
+[runner]
+# Turn bare expressions in the script into nothing, so a stray
+# variable never gets rendered to the page by accident
+magicEnabled = false

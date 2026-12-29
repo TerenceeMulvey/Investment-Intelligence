@@ -1,5 +1,9 @@
-streamlit
-yfinance
-pandas
-numpy
-plotly
+# Exact versions the app is tested with. Pinned so an install never
+# silently pulls a new (possibly compromised or vulnerable) release;
+# Dependabot opens a PR for each update and CI audits it before merge.
+# numpy 2.5 / pandas 3.1 need Python 3.12+ (the devcontainer uses 3.13).
+streamlit==1.67.0
+yfinance==1.8.0
+pandas==3.1.1
+numpy==2.5.5
+plotly==7.1.0

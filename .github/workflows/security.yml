@@ -1,0 +1,53 @@
+name: Security checks
+
+# Runs on every push and pull request, and weekly, so a vulnerability
+# disclosed after a release is caught even when no code changes.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 13 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dependency-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Audit dependencies for known vulnerabilities
+        run: |
+          pip install pip-audit
+          # Each ignore needs a reason and gets revisited when a fix ships.
+          # CVE-2026-137940 (Pillow ImageMath INT32_MIN / -1 crash): no
+          # fixed release yet; the app never runs ImageMath on images.
+          pip-audit -r requirements.txt --ignore-vuln CVE-2026-137940
+
+  static-analysis:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Bandit (Python security linter)
+        run: |
+          pip install bandit
+          bandit -r . -x ./.venv,./venv -ll
+
+      - name: Keep Streamlit security settings on
+        # Fails if anyone re-disables XSRF/CORS protection or turns error
+        # details back on, in config or in a launch command
+        run: |
+          if grep -rnE "enableXsrfProtection[ =]+false|enableCORS[ =]+false|showErrorDetails[ =]+\"?(full|stacktrace)|unsafe_allow_html *= *True" \
+               --include='*.py' --include='*.toml' --include='*.json' --include='*.yml' . \
+               | grep -v '^./.github/workflows/security.yml'; then
+            echo "::error::A Streamlit security setting was disabled (see above)."
+            exit 1
+          fi

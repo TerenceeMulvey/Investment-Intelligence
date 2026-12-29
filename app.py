@@ -5,8 +5,64 @@ import numpy as np
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import json
+import logging
+import os
+import re
+import tempfile
 from datetime import datetime
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+# INPUT VALIDATION
+# Every ticker that reaches Yahoo, the watchlist file or the page goes
+# through normalize_ticker(), so there is one place that decides what a
+# ticker may contain. Yahoo symbols look like AAPL, BRK-B, RY.TO,
+# ^GSPC, ES=F, EURUSD=X or BTC-USD.
+
+TICKER_PATTERN = re.compile(r"^[A-Z0-9^][A-Z0-9.\-=^]{0,19}$")
+TICKER_MAX_LENGTH = 20
+MAX_PEER_TICKERS = 15          # each peer is a separate Yahoo request
+MAX_STARRED = 50               # bounds the watchlist file and sidebar
+
+
+def normalize_ticker(value):
+    """An upper-cased Yahoo symbol, or None if it isn't one."""
+    if not isinstance(value, str):
+        return None
+    ticker = value.strip().upper()
+    return ticker if TICKER_PATTERN.fullmatch(ticker) else None
+
+
+def parse_tickers(text, limit, exclude=None):
+    """
+    Comma-separated tickers, de-duplicated and capped at `limit`.
+    Returns (valid tickers, rejected entries).
+    """
+    valid, rejected = [], []
+    for part in str(text).split(","):
+        if not part.strip():
+            continue
+        ticker = normalize_ticker(part)
+        if ticker is None:
+            rejected.append(part.strip()[:TICKER_MAX_LENGTH])
+        elif ticker != exclude and ticker not in valid:
+            valid.append(ticker)
+    return valid[:limit], rejected
+
+
+MARKDOWN_SPECIAL = re.compile(r"([\\`*_{}\[\]()#+\-.!|<>~:$])")
+
+
+def md_escape(text):
+    """
+    Third-party text (Yahoo names, descriptions, categories) shown
+    literally: Streamlit renders Markdown, so an unescaped name could
+    otherwise become a link, a remote image or formatting.
+    """
+    if text is None:
+        return ""
+    return MARKDOWN_SPECIAL.sub(r"\\\1", str(text))
 
 # APP CONFIGURATION
 
@@ -826,10 +882,17 @@ def show_ev_multiple_valuation(
         value=", ".join(auto_peers),
         key=f"peers_{ticker}",
     )
-    peer_tickers = tuple(dict.fromkeys(
-        p.strip().upper() for p in peer_input.split(",")
-        if p.strip() and p.strip().upper() != ticker
-    ))
+    peer_list, rejected_peers = parse_tickers(
+        peer_input, MAX_PEER_TICKERS, exclude=ticker
+    )
+    peer_tickers = tuple(peer_list)
+    if rejected_peers:
+        st.warning(
+            "Ignored invalid ticker(s): "
+            + ", ".join(md_escape(p) for p in rejected_peers)
+        )
+    if len(peer_tickers) == MAX_PEER_TICKERS:
+        st.caption(f"Using the first {MAX_PEER_TICKERS} peers.")
 
     if not peer_tickers:
         st.error("Enter at least one peer ticker to compare against.")
@@ -1387,30 +1450,71 @@ def dark_layout(fig, height, **kwargs):
 WATCHLIST_PATH = Path(__file__).with_name("watchlist.json")
 
 
+def clean_watchlist(entries):
+    """Valid, unique tickers only, at most MAX_STARRED."""
+    if not isinstance(entries, list):
+        return []
+    cleaned = []
+    for entry in entries:
+        ticker = normalize_ticker(entry)
+        if ticker and ticker not in cleaned:
+            cleaned.append(ticker)
+    return cleaned[:MAX_STARRED]
+
+
 def load_starred():
+    # The file is data from disk, so it is validated like user input:
+    # a hand-edited or corrupted file can't put arbitrary text on the
+    # page or into Yahoo requests
     try:
         data = json.loads(WATCHLIST_PATH.read_text(encoding="utf-8"))
-        return [str(t).upper() for t in data if str(t).strip()]
-    except (FileNotFoundError, json.JSONDecodeError, TypeError):
+    except (OSError, ValueError):
         return []
+    return clean_watchlist(data)
 
 
 def save_starred(tickers):
-    WATCHLIST_PATH.write_text(json.dumps(tickers, indent=2), encoding="utf-8")
+    """
+    Write to a temp file and swap it in, so a crash or two sessions
+    saving at once can't leave a half-written watchlist.
+    """
+    payload = json.dumps(clean_watchlist(tickers), indent=2)
+    fd, tmp_path = tempfile.mkstemp(
+        dir=WATCHLIST_PATH.parent, prefix=".watchlist-", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        os.replace(tmp_path, WATCHLIST_PATH)
+    except OSError:
+        logger.exception("Could not save the watchlist")
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
 
 
 def toggle_star(ticker):
+    ticker = normalize_ticker(ticker)
+    if ticker is None:
+        return
     starred = st.session_state.starred
     if ticker in starred:
         starred.remove(ticker)
-    else:
+    elif len(starred) < MAX_STARRED:
         starred.append(ticker)
+    else:
+        st.toast(f"The watchlist holds at most {MAX_STARRED} tickers.")
+        return
     save_starred(starred)
 
 
 def open_ticker(ticker):
     # Runs as a button callback, i.e. before the ticker widget is drawn.
     # The button lives in a fragment, so flag a full-app rerun too.
+    ticker = normalize_ticker(ticker)
+    if ticker is None:
+        return
     st.session_state.ticker = ticker
     st.session_state.open_pending = True
 
@@ -1450,8 +1554,9 @@ def render_starred(active_ticker=None, active_quote=None):
             on_click=open_ticker,
             args=(starred_ticker,),
             type=(
-                "primary" if starred_ticker == st.session_state.ticker
-                .upper().strip() else "secondary"
+                "primary" if starred_ticker == normalize_ticker(
+                    st.session_state.ticker
+                ) else "secondary"
             ),
             use_container_width=True,
         )
@@ -1467,10 +1572,17 @@ starred_state = {"drawn": False}
 
 st.sidebar.header("Company Analyzer")
 
-ticker_input = st.sidebar.text_input(
-    "Enter stock ticker",
-    key="ticker"
-).upper().strip()
+raw_ticker = st.sidebar.text_input(
+    "Enter stock or ETF ticker",
+    key="ticker",
+    max_chars=TICKER_MAX_LENGTH,
+)
+ticker_input = normalize_ticker(raw_ticker) or ""
+if raw_ticker.strip() and not ticker_input:
+    st.sidebar.error(
+        "Tickers can only contain letters, numbers and . - = ^ "
+        "(e.g. AAPL, BRK-B, RY.TO, ^GSPC)."
+    )
 
 analyze_button = st.sidebar.button(
     "Analyze Company",
@@ -1635,7 +1747,7 @@ if ticker_input:
         is_starred = ticker_input in st.session_state.starred
         header_col, star_col = st.columns([12, 1])
         with header_col:
-            st.header(company_name)
+            st.header(md_escape(company_name))
         with star_col:
             st.button(
                 "★" if is_starred else "☆",
@@ -1652,14 +1764,14 @@ if ticker_input:
             st.caption(
                 f"{ticker_input} | "
                 f"{'ETF' if safe_value(info, 'quoteType') == 'ETF' else 'Mutual fund'} | "
-                f"{safe_value(info, 'category', 'N/A')} | "
-                f"{safe_value(info, 'fundFamily', 'N/A')}"
+                f"{md_escape(safe_value(info, 'category', 'N/A'))} | "
+                f"{md_escape(safe_value(info, 'fundFamily', 'N/A'))}"
             )
         else:
             st.caption(
                 f"{ticker_input} | "
-                f"{safe_value(info, 'sector', 'N/A')} | "
-                f"{safe_value(info, 'industry', 'N/A')}"
+                f"{md_escape(safe_value(info, 'sector', 'N/A'))} | "
+                f"{md_escape(safe_value(info, 'industry', 'N/A'))}"
             )
 
         # ====================================================
@@ -1853,7 +1965,7 @@ if ticker_input:
                 f"{label} description unavailable."
             )
 
-            st.write(description)
+            st.write(md_escape(description))
 
             st.subheader(f"{label} Metrics")
 
@@ -2379,7 +2491,7 @@ if ticker_input:
                         )
                         if inception else "N/A"
                     )
-                    + f" · Fund family: {safe_value(info, 'fundFamily', 'N/A')}"
+                    + f" · Fund family: {md_escape(safe_value(info, 'fundFamily', 'N/A'))}"
                 )
 
                 # ---- Top holdings ----
@@ -3620,14 +3732,16 @@ if ticker_input:
                 "Illustration only, not a forecast."
             )
 
-    except Exception as e:
+    except Exception:
 
+        # Full traceback goes to the server log only; the page gets a
+        # generic message so file paths and code aren't exposed
+        logger.exception("Analysis failed for %s", ticker_input)
         st.error(
             f"Unable to analyze {ticker_input}. "
-            f"Please verify the ticker symbol."
+            "Please verify the ticker symbol, or try again later if "
+            "Yahoo Finance is not responding."
         )
-
-        st.exception(e)
 
 else:
 
